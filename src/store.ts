@@ -1,19 +1,21 @@
-// Persistent state schema, feature CRUD helpers, and unified branch auto-grouping logic.
+// Persistent state schema and feature CRUD helpers.
 import type { JsonValue, StorageApi } from 'orca/host'
 import type {
   CrossSurface,
-  AutoGroupBranchRef,
-  AutoGroupCandidate,
-  AutoGroupWorkspaceRef,
+  DeliveryRecord,
+  DispatchBoard,
   FeatureBranchRef,
   FeatureCrossAgent,
   FeatureGroup,
+  IntegrationReceipt,
   FeatureHubStoredState,
   FeatureStatus,
   FocusProjectSnapshot,
   FocusState,
+  ReleaseSnapshot,
   MrLink
 } from './protocol'
+import { branchConfirmed, deliveryRevision, productionConfirmed, resultLabels } from './delivery'
 
 export const STORAGE_KEY = 'featureHubState'
 export const STORAGE_VERSION = 1 as const
@@ -24,24 +26,6 @@ const VALID_STATUSES: ReadonlySet<string> = new Set<FeatureStatus>([
   'merging',
   'archived'
 ])
-
-export const DEFAULT_MAINLINE_BRANCHES: ReadonlySet<string> = new Set([
-  'main',
-  'master',
-  'release',
-  'prd',
-  'prod',
-  'dev',
-  'develop',
-  'head'
-])
-
-const BRANCH_TYPE_PREFIX_RE =
-  /^(?:feature|feat|fix|bugfix|hotfix|chore|refactor|task|story|req)([/_-]+)(.+)$/i
-
-// Pure ASCII username segment (e.g. `alice`, `bob`, `zhangsan`, `alice.smith`, `dev-1`).
-const LEADING_ASCII_USER_SLASH_RE = /^[a-zA-Z][a-zA-Z0-9.-]*\/+(.+)$/
-const LEADING_ASCII_USER_UNDERSCORE_RE = /^[a-zA-Z][a-zA-Z0-9.-]*_+(.+)$/
 
 export function createEmptyState(): FeatureHubStoredState {
   return {
@@ -167,15 +151,78 @@ function normalizeCrossAgent(raw: unknown): FeatureCrossAgent | null {
   }
 }
 
+function validReceipt(value: unknown): value is IntegrationReceipt {
+  return hasStrings(value, ['token', 'botId', 'chatId', 'subject']) &&
+    !!value.token && !!value.botId && typeof value.startedAt === 'number' &&
+    (value.requestId === undefined || typeof value.requestId === 'string') &&
+    (value.previousChatIds === undefined || (Array.isArray(value.previousChatIds) &&
+      value.previousChatIds.every(id => typeof id === 'string'))) &&
+    (value.status === 'pending' || value.status === 'sent')
+}
+
+export function validReviewUrl(url: string): boolean {
+  if (!url) return true
+  if (url.length > 1000 || !/^https?:\/\/\S+$/i.test(url)) return false
+  try {
+    validateExternalUrl(url)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function validRecord(value: unknown): value is DeliveryRecord {
+  if (!hasStrings(value, ['projectId', 'projectName', 'basis']) || !value.projectId ||
+      !value.basis || !Number.isSafeInteger(value.at) || Number(value.at) <= 0) return false
+  if (value.kind === 'acceptance') {
+    return typeof value.result === 'string' && Object.hasOwn(resultLabels, value.result) &&
+      typeof value.evidence === 'string' && Boolean(value.evidence.trim()) && typeof value.next === 'string'
+  }
+  return value.kind === 'pin' && typeof value.branch === 'string' && value.branch.length > 0 &&
+    typeof value.commit === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.commit) &&
+    typeof value.target === 'string' && /^refs\/(heads|remotes)\//.test(value.target) &&
+    typeof value.reviewUrl === 'string' && validReviewUrl(value.reviewUrl)
+}
+
+function validRelease(value: unknown, featureId: string): value is ReleaseSnapshot {
+  if (!hasStrings(value, ['scope', 'warning']) || !Number.isSafeInteger(value.at) ||
+      (value.automatic !== undefined && typeof value.automatic !== 'boolean') ||
+      typeof value.previousStatus !== 'string' || value.previousStatus === 'archived' ||
+      !VALID_STATUSES.has(value.previousStatus) ||
+      Number(value.at) <= 0 || Number(value.at) > 8640000000000000 - 8 * 3600000 ||
+      !Array.isArray(value.projects)) return false
+  return value.projects.every(row => {
+    if (!hasStrings(row, ['id', 'name', 'result', 'acceptanceLabel', 'mergeLabel', 'evidence', 'problem']) ||
+        (row.dirtyCount !== undefined && (!Number.isSafeInteger(row.dirtyCount) || Number(row.dirtyCount) < 0)) ||
+        (row.result !== 'partial' && !Object.hasOwn(resultLabels, String(row.result)))) return false
+    return [row.check, row.staging].every(check => check === undefined || (hasStrings(check, ['targetCommit', 'reason']) &&
+      check.featureId === featureId && check.projectId === row.id && typeof check.confirmed === 'boolean' &&
+      Number.isSafeInteger(check.pinnedAt) && Number.isSafeInteger(check.checkedAt) &&
+      (check.remote === undefined || typeof check.remote === 'boolean') &&
+      (check.mergedAt === undefined || (Number.isSafeInteger(check.mergedAt) && Number(check.mergedAt) > 0 &&
+        Number(check.mergedAt) <= 8640000000000000 - 8 * 3600000)) &&
+      (check.target === undefined || typeof check.target === 'string') &&
+      (check.sourceCommit === undefined || typeof check.sourceCommit === 'string')))
+  })
+}
+
 function normalizeFeature(raw: unknown): FeatureGroup | null {
   if (!isRecord(raw)) return null
   const id = typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : null
   const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : null
   if (!id || !name) return null
-  const status: FeatureStatus =
+  let status: FeatureStatus =
     typeof raw.status === 'string' && VALID_STATUSES.has(raw.status)
       ? (raw.status as FeatureStatus)
       : 'in-progress'
+  const release = status === 'archived' && validRelease(raw.release, id) ? raw.release : undefined
+  // Repair staging-only auto-archives without recording a user undo. The same
+  // commits must still be eligible for automatic archival once they reach master.
+  if (release?.automatic && release.projects.length &&
+      release.projects.every(row => branchConfirmed(row.staging, 'release')) &&
+      !release.projects.every(productionConfirmed)) {
+    status = release.previousStatus
+  }
   const notes = typeof raw.notes === 'string' ? raw.notes : ''
   const workspaceIds = Array.isArray(raw.workspaceIds)
     ? dedupeStrings(raw.workspaceIds.filter((x): x is string => typeof x === 'string'))
@@ -194,6 +241,13 @@ function normalizeFeature(raw: unknown): FeatureGroup | null {
     workspaceIds,
     branchRefs,
     crossAgent,
+    ...(validReceipt(raw.integration) ? { integration: raw.integration } : {}),
+    ...(Array.isArray(raw.delivery) ? { delivery: raw.delivery.filter(validRecord) } : {}),
+    ...(status === 'archived' && release ? { release } : {}),
+    ...(status !== 'archived' && typeof raw.reopenedRevision === 'string'
+      ? { reopenedRevision: raw.reopenedRevision } : {}),
+    ...(status === 'archived' && typeof raw.archivedAt === 'number' && Number.isSafeInteger(raw.archivedAt)
+      ? { archivedAt: raw.archivedAt } : {}),
     createdAt,
     updatedAt
   }
@@ -214,6 +268,38 @@ function normalizeFocus(raw: unknown): FocusState | null {
   return { featureId, snapshot }
 }
 
+function hasStrings(row: unknown, fields: string[]): row is Record<string, unknown> {
+  return isRecord(row) && fields.every(field => typeof row[field] === 'string')
+}
+
+function validDispatch(value: unknown): value is DispatchBoard {
+  if (!hasStrings(value, ['botId', 'botName']) || typeof value.syncedAt !== 'number' ||
+      !Array.isArray(value.items) || !Array.isArray(value.managed)) return false
+  if (!value.managed.every(row => hasStrings(row, ['featureId', 'workspaceId']))) return false
+  return value.items.every(item => {
+    if (!hasStrings(item, ['uid', 'title', 'description', 'doneMeans', 'status', 'chatId', 'revision',
+      'requirement', 'problem', 'terminalId', 'featureId', 'binding'])) return false
+    if (typeof item.number !== 'number' || typeof item.home !== 'boolean' || typeof item.changedAt !== 'number' ||
+        !['auto', 'manual', 'ignored', 'detached'].includes(String(item.binding))) return false
+    if (item.location !== null) {
+      const loc = item.location
+      if (!hasStrings(loc, ['workspaceId', 'instance', 'project', 'branch', 'path']) ||
+          (loc.projectId !== undefined && typeof loc.projectId !== 'string') ||
+          (loc.baseRef !== undefined && typeof loc.baseRef !== 'string') ||
+          (loc.dispatchRef !== undefined && typeof loc.dispatchRef !== 'string')) return false
+    }
+    return (item.missing === undefined || typeof item.missing === 'boolean') &&
+      (item.conflict === undefined || typeof item.conflict === 'string') &&
+      Array.isArray(item.attempts) && item.attempts.every(attempt =>
+        hasStrings(attempt, ['ref', 'state', 'subject', 'body', 'reason', 'treeId', 'sessionId']) &&
+        (attempt.latestRef === undefined || typeof attempt.latestRef === 'string') &&
+        (attempt.dispatchedAt === undefined || typeof attempt.dispatchedAt === 'number') &&
+        (attempt.treeCreatedBefore === undefined || typeof attempt.treeCreatedBefore === 'number') &&
+        typeof attempt.startedAt === 'number' && typeof attempt.settled === 'boolean' &&
+        (attempt.historical === undefined || typeof attempt.historical === 'boolean'))
+  })
+}
+
 export function normalizeStoredState(raw: unknown): FeatureHubStoredState {
   if (!isRecord(raw)) return createEmptyState()
   const features: FeatureGroup[] = []
@@ -229,6 +315,7 @@ export function normalizeStoredState(raw: unknown): FeatureHubStoredState {
   }
   const focus = normalizeFocus(raw.focus)
   return {
+    ...(validDispatch(raw.dispatch) ? { dispatch: raw.dispatch } : {}),
     version: STORAGE_VERSION,
     features,
     focus
@@ -294,6 +381,7 @@ export function createFeature(
     id: generateId('feat'),
     name,
     status,
+    ...(status === 'archived' ? { archivedAt: now } : {}),
     notes: (input.notes ?? '').trim(),
     mrLinks,
     workspaceIds: dedupeStrings(input.workspaceIds ?? []),
@@ -340,6 +428,15 @@ export function updateFeature(
     notes: nextNotes,
     updatedAt: now
   }
+  if (nextStatus === 'archived') {
+    if (prev.status !== 'archived') updated.archivedAt = now
+    delete updated.reopenedRevision
+  } else {
+    // Respect an explicit undo across refreshes until the delivered commits change.
+    if (prev.release) updated.reopenedRevision = deliveryRevision(prev.release.projects)
+    delete updated.archivedAt
+    delete updated.release
+  }
   const features = [...state.features]
   features[idx] = updated
   return {
@@ -357,7 +454,7 @@ export function deleteFeature(
     return { state, deleted: false }
   }
   return {
-    state: { ...state, features },
+    state: releaseTaskBindings({ ...state, features }, id),
     deleted: true
   }
 }
@@ -398,6 +495,16 @@ export function attachWorkspacesToFeature(
   return attachItemsToFeature(state, featureId, { workspaceIds }, now)
 }
 
+function releaseTaskBindings(state: FeatureHubStoredState, featureId: string, workspaceId?: string) {
+  const board = state.dispatch
+  if (!board) return state
+  const matches = (id: string, ws?: string) => featureId === id && (!workspaceId || ws === workspaceId)
+  const items = board.items.map(item => matches(item.featureId, item.location?.workspaceId)
+    ? { ...item, featureId: '', binding: 'detached' as const } : item)
+  const managed = board.managed.filter(link => !matches(link.featureId, link.workspaceId))
+  return { ...state, dispatch: { ...board, items, managed } }
+}
+
 export function detachWorkspaceFromFeature(
   state: FeatureHubStoredState,
   featureId: string,
@@ -418,7 +525,7 @@ export function detachWorkspaceFromFeature(
   const features = [...state.features]
   features[idx] = updated
   return {
-    state: { ...state, features },
+    state: releaseTaskBindings({ ...state, features }, featureId, workspaceId),
     feature: updated
   }
 }
@@ -463,6 +570,14 @@ export function removeWorkspaceFromAllFeatures(
     }
     return feature
   })
+  if (state.dispatch) {
+    const items = state.dispatch.items.map(item => {
+      if (!item.location || !workspaceIdsToRemove.has(item.location.workspaceId)) return item
+      changed = true
+      return { ...item, terminalId: '', problem: '工作树已移除' }
+    })
+    state = { ...state, dispatch: { ...state.dispatch, items } }
+  }
   return changed ? { state: { ...state, features }, changed: true } : { state, changed: false }
 }
 
@@ -543,296 +658,4 @@ export function setFeatureCrossAgent(
     state: { ...state, features },
     feature: updated
   }
-}
-
-export function isMainlineBranch(branch: string | null | undefined): boolean {
-  if (!branch) return true
-  const cleaned = branch
-    .trim()
-    .replace(/^refs\/heads\//i, '')
-    .replace(/^origin\//i, '')
-    .toLowerCase()
-  if (!cleaned) return true
-  return DEFAULT_MAINLINE_BRANCHES.has(cleaned)
-}
-
-/**
- * Strips common team branch prefixes and returns a normalized grouping key
- * so matching feature branches across repos cluster together.
- *
- * Supported conventions:
- * - Type + ASCII username + slug:
- *   - `feature_<user>_<slug>`, `feat_<user>_<slug>`, `fix_<user>_<slug>`,
- *     `bugfix_<user>_<slug>`, `hotfix_<user>_<slug>`
- *     (e.g. `feature_alice_payment-v2` & `feature_bob_payment-v2` -> `payment-v2`,
- *     `feature_zhangsan_国际支付优化` -> `国际支付优化`)
- *   - `feature/<user>/<slug>`, `feature/<user>_<slug>`
- * - Type + slug (no username segment):
- *   - `feature/<slug>`, `feat/<slug>`, `fix/<slug>`, `bugfix/<slug>`, `hotfix/<slug>`
- *   - `feature_<slug>`, `feat_<slug>`, `fix_<slug>`
- *     (e.g. `feature_checkout` -> `checkout`, `feature_国际支付优化` -> `国际支付优化`)
- * - Username + optional type + slug:
- *   - `<user>/<slug>`, `<user>/feature/<slug>` (e.g. `alice/payment-v2` -> `payment-v2`)
- *
- * Username stripping runs at most once and only when `<user>` is pure ASCII
- * (`[a-zA-Z][a-zA-Z0-9.-]*`) followed by a non-empty remainder. Underscore-separated
- * `<user>_<rest>` is only stripped after a recognized type prefix with `_` or `/`,
- * so plain branch names like `checkout_flow` or `feature_国际支付_优化` are not over-stripped.
- * Note that `feature_checkout_flow` shares the syntactic shape of `feature_<user>_<slug>` and
- * normalizes consistently to `flow`, whereas `feature_alice_checkout_flow` strips only `alice_`
- * to `checkout_flow` and `feature_checkout` preserves `checkout`.
- */
-export function normalizeBranchGroupKey(branch: string): string {
-  const original = branch
-    .trim()
-    .replace(/^refs\/heads\//i, '')
-    .replace(/^origin\//i, '')
-  if (!original) return ''
-
-  let current = original
-  let strippedType = false
-  let typeSep = ''
-
-  // 1. Strip one leading type prefix if followed by a non-empty remainder.
-  const typeMatch = current.match(BRANCH_TYPE_PREFIX_RE)
-  if (typeMatch && typeMatch[2].trim().length > 0) {
-    typeSep = typeMatch[1]
-    current = typeMatch[2].trim()
-    strippedType = true
-  }
-
-  // 2. Strip at most one leading pure-ASCII username segment.
-  const userSlashMatch = current.match(LEADING_ASCII_USER_SLASH_RE)
-  if (userSlashMatch && userSlashMatch[1].trim().length > 0) {
-    current = userSlashMatch[1].trim()
-    // Support `<user>/<type>/<slug>` (e.g. `alice/feature/payment-v2` -> `payment-v2`).
-    if (!strippedType) {
-      const nestedTypeMatch = current.match(BRANCH_TYPE_PREFIX_RE)
-      if (nestedTypeMatch && nestedTypeMatch[2].trim().length > 0) {
-        current = nestedTypeMatch[2].trim()
-      }
-    }
-  } else if (strippedType && (typeSep.includes('_') || typeSep.includes('/'))) {
-    const userUnderscoreMatch = current.match(LEADING_ASCII_USER_UNDERSCORE_RE)
-    if (userUnderscoreMatch && userUnderscoreMatch[1].trim().length > 0) {
-      current = userUnderscoreMatch[1].trim()
-    }
-  }
-
-  const normalized = current.toLowerCase()
-  return normalized.length > 0 ? normalized : original.toLowerCase()
-}
-
-export type AutoGroupSourceWorkspace = {
-  id: string
-  kind: 'worktree' | 'folder'
-  projectId?: string | null
-  projectName: string
-  branch: string | null
-  path: string
-  lastActivityAt?: number | null
-}
-
-export type AutoGroupSourceBranch = {
-  projectId: string
-  projectName: string
-  repoPath: string
-  branch: string
-  lastCommitAt: number | null
-  checkedOut: boolean
-  workspaceId: string | null
-}
-
-function maxTimestamp(a: number | null, b: number | null): number | null {
-  if (a === null) return b
-  if (b === null) return a
-  return Math.max(a, b)
-}
-
-/**
- * Discovers unassigned feature worktrees AND un-checked-out local feature branches,
- * grouped by normalized branch key.
- * Also detects matching existing non-archived Feature Groups so new branches can be merged in 1 click.
- * Multi-repo groups are ranked first (by repo count desc, then most recent commit/activity desc),
- * followed by single-repo groups.
- */
-export function discoverAutoGroups(
-  workspaces: readonly AutoGroupSourceWorkspace[],
-  features: readonly FeatureGroup[],
-  localBranches: readonly AutoGroupSourceBranch[] = []
-): AutoGroupCandidate[] {
-  const wsById = new Map<string, AutoGroupSourceWorkspace>()
-  for (const ws of workspaces) {
-    wsById.set(ws.id, ws)
-  }
-
-  // Index commit times from scanned local branches so checked-out worktrees can also use commit recency.
-  const branchCommitAt = new Map<string, number | null>()
-  for (const lb of localBranches) {
-    branchCommitAt.set(branchRefKey(lb.projectId, lb.branch), lb.lastCommitAt)
-  }
-
-  const assignedWorkspaceIds = new Set<string>()
-  const assignedBranchKeys = new Set<string>()
-  const existingFeatureByKey = new Map<string, { id: string; name: string }>()
-
-  const registerFeatureMatch = (rawKey: string, feature: FeatureGroup): void => {
-    const key = rawKey.trim().toLowerCase()
-    if (!key || existingFeatureByKey.has(key)) return
-    existingFeatureByKey.set(key, { id: feature.id, name: feature.name })
-  }
-
-  for (const feature of features) {
-    if (feature.status === 'archived') continue
-
-    registerFeatureMatch(feature.name, feature)
-    registerFeatureMatch(normalizeBranchGroupKey(feature.name), feature)
-
-    for (const wsId of feature.workspaceIds) {
-      assignedWorkspaceIds.add(wsId)
-      const ws = wsById.get(wsId)
-      if (ws?.branch && !isMainlineBranch(ws.branch)) {
-        if (ws.projectId) {
-          assignedBranchKeys.add(branchRefKey(ws.projectId, ws.branch))
-        }
-        registerFeatureMatch(normalizeBranchGroupKey(ws.branch), feature)
-      }
-    }
-
-    for (const ref of feature.branchRefs ?? []) {
-      assignedBranchKeys.add(branchRefKey(ref.projectId, ref.branch))
-      if (!isMainlineBranch(ref.branch)) {
-        registerFeatureMatch(normalizeBranchGroupKey(ref.branch), feature)
-      }
-    }
-  }
-
-  const buckets = new Map<
-    string,
-    {
-      branches: Set<string>
-      repoKeys: Set<string>
-      seenBranchKeys: Set<string>
-      latestActivityAt: number | null
-      workspaces: AutoGroupWorkspaceRef[]
-      localBranches: AutoGroupBranchRef[]
-    }
-  >()
-
-  const getOrCreateBucket = (key: string) => {
-    let bucket = buckets.get(key)
-    if (!bucket) {
-      bucket = {
-        branches: new Set(),
-        repoKeys: new Set(),
-        seenBranchKeys: new Set(),
-        latestActivityAt: null,
-        workspaces: [],
-        localBranches: []
-      }
-      buckets.set(key, bucket)
-    }
-    return bucket
-  }
-
-  // 1. Checked-out feature worktrees
-  for (const ws of workspaces) {
-    if (ws.kind !== 'worktree') continue
-    if (!ws.branch || isMainlineBranch(ws.branch)) continue
-    if (assignedWorkspaceIds.has(ws.id)) continue
-    const bKey = ws.projectId ? branchRefKey(ws.projectId, ws.branch) : null
-    if (bKey && assignedBranchKeys.has(bKey)) continue
-
-    const key = normalizeBranchGroupKey(ws.branch)
-    if (!key) continue
-
-    const commitAt = bKey ? (branchCommitAt.get(bKey) ?? null) : null
-    const activityAt = maxTimestamp(ws.lastActivityAt ?? null, commitAt)
-
-    const bucket = getOrCreateBucket(key)
-    bucket.branches.add(ws.branch)
-    bucket.repoKeys.add(ws.projectId ?? ws.projectName)
-    if (bKey) bucket.seenBranchKeys.add(bKey)
-    bucket.latestActivityAt = maxTimestamp(bucket.latestActivityAt, activityAt)
-    bucket.workspaces.push({
-      id: ws.id,
-      projectId: ws.projectId ?? null,
-      projectName: ws.projectName,
-      branch: ws.branch,
-      path: ws.path,
-      lastActivityAt: activityAt
-    })
-  }
-
-  // 2. Un-checked-out local feature branches
-  for (const lb of localBranches) {
-    if (lb.checkedOut) continue
-    if (!lb.branch || isMainlineBranch(lb.branch)) continue
-    const bKey = branchRefKey(lb.projectId, lb.branch)
-    if (assignedBranchKeys.has(bKey)) continue
-
-    const key = normalizeBranchGroupKey(lb.branch)
-    if (!key) continue
-
-    const bucket = getOrCreateBucket(key)
-    if (bucket.seenBranchKeys.has(bKey)) continue
-
-    bucket.branches.add(lb.branch)
-    bucket.repoKeys.add(lb.projectId)
-    bucket.seenBranchKeys.add(bKey)
-    bucket.latestActivityAt = maxTimestamp(bucket.latestActivityAt, lb.lastCommitAt)
-    bucket.localBranches.push({
-      projectId: lb.projectId,
-      projectName: lb.projectName,
-      branch: lb.branch,
-      repoPath: lb.repoPath,
-      lastCommitAt: lb.lastCommitAt
-    })
-  }
-
-  const candidates: AutoGroupCandidate[] = []
-  for (const [key, bucket] of buckets.entries()) {
-    bucket.workspaces.sort((a, b) => a.projectName.localeCompare(b.projectName))
-    bucket.localBranches.sort(
-      (a, b) => a.projectName.localeCompare(b.projectName) || a.branch.localeCompare(b.branch)
-    )
-    const uniqueBranches = [...bucket.branches].sort((a, b) => a.localeCompare(b))
-    const matched = existingFeatureByKey.get(key) ?? null
-    candidates.push({
-      key,
-      suggestedName: key,
-      branchDisplay:
-        uniqueBranches.length === 1
-          ? uniqueBranches[0]
-          : `${uniqueBranches[0]} 等 ${uniqueBranches.length} 个变体`,
-      repoCount: bucket.repoKeys.size,
-      latestActivityAt: bucket.latestActivityAt,
-      workspaceIds: bucket.workspaces.map((w) => w.id),
-      workspaces: bucket.workspaces,
-      branchRefs: bucket.localBranches.map((b) => ({
-        projectId: b.projectId,
-        branch: b.branch
-      })),
-      localBranches: bucket.localBranches,
-      matchedFeatureId: matched?.id ?? null,
-      matchedFeatureName: matched?.name ?? null
-    })
-  }
-
-  candidates.sort((a, b) => {
-    const aMulti = a.repoCount >= 2 ? 1 : 0
-    const bMulti = b.repoCount >= 2 ? 1 : 0
-    if (aMulti !== bMulti) return bMulti - aMulti
-    if (a.repoCount !== b.repoCount) {
-      return b.repoCount - a.repoCount
-    }
-    const aActivity = a.latestActivityAt ?? -1
-    const bActivity = b.latestActivityAt ?? -1
-    if (aActivity !== bActivity) {
-      return bActivity - aActivity
-    }
-    return a.key.localeCompare(b.key)
-  })
-
-  return candidates
 }

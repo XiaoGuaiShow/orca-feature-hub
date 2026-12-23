@@ -1,28 +1,26 @@
-# Feature Hub / 跨项目需求管家 (`feature-hub`)
+# Feature Hub / 需求分发看板 (`dispatch-feature-hub`)
 
-[简体中文](README.md) · [MIT license](LICENSE) · [Project home](https://github.com/maxichao/orca-feature-hub)
+[简体中文](README.md) · [MIT license](LICENSE) · [Upstream project](https://github.com/maxichao/orca-feature-hub)
 
-![Teal repository branches converge into one feature](assets/cover.png)
+![Feature Hub dispatch board](assets/cover.png)
 
-Feature Hub is an Orca sidebar plugin for work spanning several Git repositories. Version `0.2.6` groups worktrees and local branches by feature, shows Git and agent status, creates worktrees in background batches with deduplication, and hands cross-repository context directly to an Orca Bot (such as `PM`) in a dedicated chat while keeping per-repo Chat/CLI launches. Focus mode temporarily hides unrelated Git projects and restores their previous visibility when you exit.
-
-For example, a fictional **Unified checkout** feature touches `checkout-web`, `order-service` and `payment-api`. Their `feature/unified-checkout` branches appear together, so you can follow progress and ask one selected agent to analyze their shared context. Merging code remains your responsibility.
+This Orca sidebar plugin syncs tasks from the **需求分发** Bot. Each feature has one card showing its repositories, development sessions and progress through staging and production. For example, the **统一结账** (Unified checkout) card shows the tasks dispatched to `checkout-web`, `order-service` and `payment-api`.
 
 ## Install and authorize
 
 Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows and macOS are supported. Enable the plugin system under **Settings → Plugins**, or run `orca plugin system on` yourself.
 
+This edition is based on `maxichao/orca-feature-hub@v0.2.6`. Run the following command from the folder containing this edition's `orca-plugin.json`.
+
 ```sh
-orca plugin install maxichao/orca-feature-hub
-# Optional: pin a published version
-orca plugin install maxichao/orca-feature-hub@v0.2.6
+orca plugin install .
 ```
 
 Code plugins require consent. The initial command returns `approval_required` (exit 3), the source, requested access and a content fingerprint; it does not install the plugin without approval. Read the access and data-flow sections below. If you agree, use the fingerprint returned for that exact command:
 
 ```sh
-orca plugin install maxichao/orca-feature-hub --approve <fingerprint>
-orca plugin open maxichao.feature-hub --panel feature-hub
+orca plugin install . --approve <fingerprint>
+orca plugin open local.dispatch-feature-hub --panel feature-hub
 ```
 
 Approval is your decision. Do not copy a placeholder fingerprint or let an agent approve access for you. Publisher identity comes from the repository owner; the manifest intentionally omits the deprecated `publisher` field. These source-install instructions do not imply a community listing or official review.
@@ -34,31 +32,23 @@ orca plugin install git@github.com:<owner>/orca-feature-hub.git
 orca plugin install https://github.com/<owner>/orca-feature-hub.git
 ```
 
-## First feature in five steps
+## Using the board
 
-1. Add the local repositories to Orca and open **跨项目需求管家** in the sidebar.
-2. Choose **自动归组** (Auto-group), preview matches, then create a feature or merge them into an existing feature. You can also create a feature manually and attach repositories.
-3. Inspect each branch, changed-file count, ahead/behind and agent state. **跳转** opens its workspace. **批量建分支** creates matching worktrees across selected repositories from your chosen base; failures are reported per repository.
-4. Choose **跨仓智能体**, preview context, select the target workspace, agent, Chat or CLI, and whether to include Git / conversation summaries. Start only after reviewing the content.
-5. Use **专注** to hide unrelated Git projects. Exit focus to restore visibility, and archive the feature when finished.
+1. Add the projects to Orca and ask the **需求分发** Bot to dispatch a task for each project in the agreed scope. Use the full feature name for both the worktree display name and Git branch, e.g. `feature/统一结账`. See the [Bot template](bot-template.md).
+2. Open **需求分发看板** in the sidebar. Check the number of dispatched projects on the card. Select **查看详情** to see the requirement ID, scope and worktree path.
+3. Choose **打开会话** on a repository to resume development. **跨仓联调** opens a new dedicated chat and sends a cross-repository integration request immediately. Use **查看联调清单** or **切回联调会话** to revisit the latest result.
+4. Check staging and production progress. Once development and local checks pass and the worktree and commits are verified, the plugin can merge into and push the staging branch `release`. It checks production `master` in read-only mode and archives the feature when every relevant remote `master` contains the feature commits.
 
-![Real component rendering of the fictional Unified checkout feature](assets/feature-overview.png)
+![Three dispatched tasks, repository status and integration action for Unified checkout](assets/feature-overview.png)
 
-![Real auto-grouping preview for the same three repositories](assets/auto-group.png)
+The example uses the actual panel rendered offline with fictional data. See [showcase assets](assets/README.md).
 
-These are offline renders of the real panel with the installed Orca component renderer and fictional test data. No real user interface was captured, no business repository was changed and no agent session was started. See [asset provenance and reproduction](assets/README.md), including the original panel images.
+## How tasks relate to repositories
 
-## Capabilities
-
-- Create, edit, delete, archive and restore features; track in-progress, testing, ready-to-merge and archived states, notes and MR/PR links. Search by feature, notes, repository or branch.
-- **Delete a feature** to remove its record only. Both cleanup options are off by default. Select worktree removal to review the directly linked local worktrees, repositories and full branch names. You can then opt to delete local branches that Orca confirms are merged. Remote branches are preserved. If a worktree removal fails, the feature and remaining links are kept for retry.
-- Group checked-out worktrees and un-checked-out local branches by normalized branch name. Multi-repository candidates rank first. Common mainline names (`main`, `master`, `release`, `dev`, `develop`, `prd`, `prod`) are filtered.
-- Recognize common branch conventions without hardcoded personal usernames: `feature_<user>_<slug>`, `feat_<user>_<slug>`, `fix_<user>_<slug>`, `bugfix_<user>_<slug>`, `hotfix_<user>_<slug>`; slash forms such as `feature/<slug>`, `feature/<user>/<slug>`, `feature/<user>_<slug>`, `<user>/<slug>`, `<user>/feature/<slug>`; and no-user forms such as `feature_checkout`. Chinese feature names work too.
-- Show Git changed-file counts and ahead/behind plus working, permission, done and idle agent states. Workspace/agent events refresh the panel and status bar.
-- Open workspaces, launch a selected agent with an initial prompt in Chat or CLI, safely switch local branches, or create independent worktrees. Safe switching refuses a dirty main workspace.
-- Launch a cross-repository agent with collected context, bind the resulting session, return to it or unbind it. The panel remembers the chosen launch surface; Orca may report a terminal fallback when Chat is unavailable.
-- Batch-create worktrees without one repository's failure cancelling successful ones. Attach successful results to the feature.
-- Focus only related Git projects; folder projects stay visible. Switching focus preserves the original visibility snapshot for restoration.
+- The board matches Bot tasks by requirement ID first. For older tasks without an ID, it checks the full `feature/<feature name>` branch and worktree records. Open **未归组** to inspect conflicts.
+- Linked worktrees show branch names, Git change counts, ahead/behind counts and agent state. **刷新状态** refreshes status and syncs tasks.
+- Search by feature name, notes, repository or branch. **专注** temporarily hides unrelated Git projects and restores their visibility on exit.
+- Legacy local features support archiving, restoring and deleting. Deleting removes the record by default. If you choose to remove linked worktrees, you can also remove local branches Orca confirms are merged. A partial failure keeps the feature and remaining links for retry.
 
 ## Permissions and data flow
 
@@ -71,52 +61,52 @@ These are offline renders of the real panel with the installed Orca component re
 | `agent:launch` | Start the selected agent in the selected workspace using Chat or CLI |
 | `storage:own` | Persist features, associations, session bindings and focus state |
 
-The plugin retains these six capabilities. Its `trusted-worker` runs Node code with your operating-system account's access: **it is not a filesystem sandbox**. It invokes local Git and the Orca CLI and writes context snapshots in the system temporary directory. Git supplies local branches, commit records, diff statistics and changed filenames, and performs safe checkout. The Orca CLI supplies conversation summaries and Chat launches. The manifest has no `history:read` grant: summaries are queried through the local CLI, not that host API. Capability grants do not restrict Node's operating-system access.
+The `trusted-worker` runs Node code with your operating-system account's access. It calls the local Orca CLI to read dispatch records, locate worktrees and open chats. It uses Git to check linked worktrees, commits and progress on remote branches. When staging checks pass, the worker merges into and pushes `release`. Access to production `master` is read-only.
 
-Data flows from local projects/Git into the worker, then the panel/preview, then the agent you select. Cross-repository context can include absolute local paths, branches, base-relative commit records, diff statistics, changed filenames, feature notes and MR/PR links. Optional conversation context contains up to three entries per repository from the past 14 days: titles, initial prompts and excerpts from the latest assistant responses. Git and conversation inclusion can be selected in the panel; unavailable history degrades gracefully and depends on the local CLI and existing history settings.
+**跨仓联调** writes a temporary Markdown file and sends an integration request to a new dedicated **需求分发** Bot chat. The Bot and its model service may receive project paths, branches, task scope, acceptance criteria, recent task results, Git diff statistics and uncommitted filenames.
 
-The full Markdown snapshot is written beneath `orca-feature-hub` in the system temporary directory. Inline prompts may be shortened; the selected agent can read the full file at the supplied path. The plugin does not automatically publish this snapshot as a public showcase image. Your selected agent and model service may receive prompts and file contents under their own policies and your organization settings. Disabling Git/history does not remove sensitive notes, paths or your own prompt. Review before launching, keep credentials/private conversations out of notes and prompts, and clean temporary snapshots after use when appropriate. Permission prompts shown as **待确认** remain for a person to handle.
+For legacy local features, **跨仓智能体** offers a context preview with optional Git and recent conversation summaries. History comes from the local Orca CLI and depends on current history settings. Full snapshots are stored under `orca-feature-hub` in the system temporary directory. Handle prompts, conversations and files according to your repository's confidentiality requirements.
 
 ## Updates and troubleshooting
 
 ```sh
 orca plugin list --json
-orca plugin update maxichao.feature-hub
+orca plugin update <pluginKey>
 orca plugin update --all
 ```
 
-Use the actual plugin key from `list`; a local folder normally becomes `local.feature-hub`. Updates from the same source with no new access reuse existing approval; expanded access requires a new review and fingerprint.
+Use the actual plugin key from `list`; a local folder normally becomes `local.dispatch-feature-hub`. Updates from the same source with no new access reuse existing approval; expanded access requires a new review and fingerprint.
 
 | Symptom | Action |
 | --- | --- |
 | `approval_required` / `approval_stale` | Review the current source and access; only you decide whether to run its returned approval command |
 | `plugin_system_disabled` | Enable the plugin system in Settings → Plugins |
 | Cannot find panel | Check `plugin list`, then `orca plugin open <pluginKey> --panel feature-hub` |
-| No grouping candidates | Add repositories to Orca, confirm local non-mainline branches exist, then refresh |
-| Git status missing | Check Git, local paths, permissions and upstream configuration; remote hosts are not scanned as local Git |
+| Missing task | Check the task and project list in the **需求分发** Bot, select **刷新状态**, then check **未归组** for conflicts |
+| Git status missing | Check local Git, linked worktree paths, permissions and remote configuration |
 | Checkout blocked | Handle uncommitted changes yourself, or create an independent worktree; the plugin does not discard changes |
-| Chat launch fails | Check the agent installation, Chat support, Orca CLI and workspace selector; use CLI or read the fallback explanation |
+| Cannot open session | Check the latest task run, its linked worktree and local Orca CLI availability |
 | Conversation summaries absent | Check local CLI/history availability; do not enable history just to populate a preview |
 | Private install fails | Configure Git credentials on the Orca host; never embed tokens in a URL |
 
-## Development and versions
+## Development and upstream versions
+
+Orca loads TypeScript and TSX directly. Run this command from the plugin directory to validate the manifest.
 
 ```sh
 orca plugin validate . --json
-orca plugin test . --json
-orca plugin check . --json
 ```
 
-There is no build step: Orca loads TypeScript/TSX directly. Test and check execute trusted code locally, outside a sandbox. Check validates the manifest and renders scenarios; it is not a complete TypeScript type check.
+This internal edition retains the upstream `v0.2.6` tests and showcase scenarios. They depend on removed APIs, so `orca plugin test .`, `orca plugin check .` and repository-wide type checking fail. To verify the running plugin, open the board in the Orca sidebar and check the feature cards, repository status and session buttons.
 
 - **0.2.6** adds optional cleanup of linked worktrees and merged local branches when deleting a feature, with results for each branch.
-- **0.2.5:** Simplify cross-repository handoffs to dedicated Orca Bot chats (defaulting to `PM`, compact `FH:` chat title prefix, exact `bot chats open --focus` refocus, keeping per-repo Chat/CLI), move batch worktree creation to bounded background jobs with progress & deduplication (avoiding 30s RPC timeouts), add event debouncing and serialized storage writes, keeping all 6 capabilities unchanged.
+- **0.2.5:** Simplify cross-repository handoffs to dedicated Orca Bot chats (defaulting to `PM`, compact `FH:` chat title prefix, exact `bot chats open --focus` refocus, keeping per-repo Chat/CLI), support concurrency limits, progress and deduplication for batch worktree creation, add event debouncing and serialized storage writes, keeping all 6 capabilities unchanged.
 - **0.2.4:** MIT license, bilingual documentation, original icon/cover and fictional real-component showcase. Runtime logic, minimum Orca version and permissions remain those of 0.2.3.
 - **0.2.3:** Normalize CLI worktree selectors for Chat launches with path fallback (`d709fb6`).
 - **0.2.2:** Windows Orca CLI path/environment fixes and inline card forms.
 - **0.2.1:** Chat / CLI launch selection.
 - **0.2.0:** Cross-repository context agents.
-- **0.1.0:** Feature management, grouping, status, batch worktrees and focus mode.
+- **0.1.0:** Feature management, status, batch worktrees and focus mode.
 
 ## License
 

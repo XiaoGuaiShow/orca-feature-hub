@@ -1,8 +1,18 @@
-// Worker process for 跨项目需求管家 (local.feature-hub).
-// Coordinates persistent feature state, local Git branch scanning, safe branch checkout,
+// Worker process for 需求分发看板 (local.dispatch-feature-hub).
+// Coordinates persistent feature state, safe branch checkout,
 // live Git & agent status, batch worktree creation, sidebar focus mode, status bar updates,
 // and Orca workspace/agent event subscriptions.
 import type { Disposable, HostErrorCode, OrcaWorkerApi } from 'orca/worker'
+import { Buffer } from 'node:buffer'
+import { isDeepStrictEqual } from 'node:util'
+import { changeBinding, mergeBoard, readDispatchBoard, sourceBot } from './bot-items'
+import { integrationProjects } from './dispatch-scope'
+import { acceptanceRecord, appendRecord, branchConfirmed, captureRelease, dailySummary, deliveryOverview, selectedProject, stagingIssue } from './delivery'
+import { deliveryHead, inspectMerges, localRepo, mergeIntoRelease, verifyPin, type MergeCache } from './merge-tracking'
+import {
+  inspectIntegration, openIntegrationChat, previewIntegration, readIntegrationResult, sendIntegration,
+  type IntegrationDraft
+} from './integration'
 import {
   buildCrossRepoPrompt,
   collectFeatureContext,
@@ -15,10 +25,9 @@ import {
 } from './context'
 import {
   collectGitStatuses,
-  collectLocalBranches,
   isLocalHost,
-  safeCheckoutBranch,
-  type ScannedLocalBranch
+  runBoundedPool,
+  safeCheckoutBranch
 } from './git'
 import type {
   AgentState,
@@ -35,7 +44,9 @@ import type {
   FocusProjectSnapshot,
   FocusSummary,
   GitRepoStatus,
-  LocalBranchSnapshot,
+  IntegrationReceipt,
+  MergeCheck,
+  OpenSessionInput,
   ProjectSnapshot,
   WorkspaceSnapshot
 } from './protocol'
@@ -48,8 +59,6 @@ import {
   deriveWorktreeName,
   detachBranchRefFromFeature,
   detachWorkspaceFromFeature,
-  discoverAutoGroups,
-  isMainlineBranch,
   loadState,
   removeMrLinkFromFeature,
   removeWorkspaceFromAllFeatures,
@@ -60,7 +69,6 @@ import {
 
 const STATUS_BAR_ID = 'focus-status'
 const GIT_CACHE_TTL_MS = 5000
-const BRANCH_CACHE_TTL_MS = 5000
 const AGENT_CHAT_LAUNCH_TIMEOUT_MS = 15000
 
 const activeDisposables: Disposable[] = []
@@ -564,6 +572,16 @@ function normalizeBranchName(branch: string | null | undefined): string | null {
   return cleaned.length > 0 ? cleaned : null
 }
 
+function indexWorktreesByBranch(workspaces: Iterable<WorkspaceSnapshot>): Map<string, WorkspaceSnapshot> {
+  const worktrees = new Map<string, WorkspaceSnapshot>()
+  for (const ws of workspaces) {
+    if (ws.kind !== 'worktree' || !ws.projectId || !ws.branch) continue
+    const key = branchRefKey(ws.projectId, ws.branch)
+    if (!worktrees.has(key)) worktrees.set(key, ws)
+  }
+  return worktrees
+}
+
 function describeBranchResult(result: Record<string, unknown>): string {
   const { branchDeleted, branchDeleteOutcome } = result
   if (branchDeleted === true && (branchDeleteOutcome === 'deleted' || branchDeleteOutcome === undefined)) {
@@ -619,7 +637,8 @@ async function botCommand(args: string[], timeout = 3000) {
   const response = tryParseJsonObject(await activeOrcaCliExec([...args, '--json'], timeout))
   if (!response || response.ok === false) {
     const error = response?.error
-    throw workerError('action_failed', isRecord(error) && nonEmptyString(error.message) || 'Bot 命令失败')
+    const failure = workerError('action_failed', isRecord(error) && nonEmptyString(error.message) || 'Bot 命令失败')
+    throw Object.assign(failure, { response })
   }
   return isRecord(response.result) ? response.result : {}
 }
@@ -664,8 +683,16 @@ async function findBotChat(bot: string, subject: string, since: number): Promise
 export default function activate(orca: OrcaWorkerApi): void {
   const disposables: Disposable[] = []
   const gitCache = new Map<string, { status: GitRepoStatus | null; checkedAt: number }>()
-  const branchCache = new Map<string, { branches: ScannedLocalBranch[]; checkedAt: number }>()
+  const mergeCache: MergeCache = new Map()
+  const mergeErrors = new Map<string, string>()
+  const mergeKey = (check: MergeCheck) => JSON.stringify([check.featureId, check.projectId, check.sourceCommit, check.targetCommit])
   let inFlightRefresh: Promise<DashboardSnapshot> | null = null
+  let dispatchError = ''
+  let syncActive = false
+  let syncInFlight: Promise<DashboardSnapshot> | undefined
+  let syncingIncremental = false
+  let syncTimer: ReturnType<typeof setTimeout> | undefined
+  let disposed = false
 
   let writeTail = Promise.resolve()
   function writeState<T>(operation: (state: FeatureHubStoredState) => Promise<T>): Promise<T> {
@@ -762,16 +789,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       const feature = snapshot.features.find((f) => f.id === snapshot.focus?.featureId)
       const wsIds = new Set<string>(feature?.workspaceIds ?? [])
-      const branchByKey = new Map<string, LocalBranchSnapshot>()
-      for (const lb of snapshot.localBranches) {
-        branchByKey.set(lb.key, lb)
-      }
-
+      const worktrees = indexWorktreesByBranch(Object.values(snapshot.workspaces))
       let extraUncheckedCount = 0
       for (const ref of feature?.branchRefs ?? []) {
-        const matched = branchByKey.get(branchRefKey(ref.projectId, ref.branch))
-        if (matched?.checkedOut && matched.workspaceId) {
-          wsIds.add(matched.workspaceId)
+        const matched = worktrees.get(branchRefKey(ref.projectId, ref.branch))
+        if (matched) {
+          wsIds.add(matched.id)
         } else {
           extraUncheckedCount += 1
         }
@@ -816,8 +839,6 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     const workspaces: Record<string, WorkspaceSnapshot> = {}
-    const workspaceList: WorkspaceSnapshot[] = []
-    const worktreeByProjectBranch = new Map<string, WorkspaceSnapshot>()
 
     for (const raw of wsRes.workspaces ?? []) {
       const project = raw.projectId ? projectById.get(raw.projectId) : undefined
@@ -849,17 +870,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         isFocused: focusedWorkspaceId !== null && raw.id === focusedWorkspaceId
       }
       workspaces[ws.id] = ws
-      workspaceList.push(ws)
-
-      if (ws.kind === 'worktree' && ws.projectId && ws.branch) {
-        const key = branchRefKey(ws.projectId, ws.branch)
-        if (!worktreeByProjectBranch.has(key)) {
-          worktreeByProjectBranch.set(key, ws)
-        }
-      }
     }
 
     // Track workspaces referenced directly by workspaceIds OR indirectly via checked-out branchRefs.
+    const worktreeByProjectBranch = indexWorktreesByBranch(Object.values(workspaces))
     const assignedActiveIds = new Set<string>()
     for (const feature of state.features) {
       if (feature.status === 'archived') continue
@@ -874,22 +888,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    // Scan local git branches across all local git projects with caching and bounded concurrency.
     const now = Date.now()
-    const branchScanTargets: { id: string; path: string; hostId: string | null }[] = []
-    const scannedByProject = new Map<string, ScannedLocalBranch[]>()
-
-    for (const project of projects) {
-      if (project.kind !== 'git') continue
-      if (!isLocalHost(project.hostId)) continue
-      const cached = branchCache.get(project.id)
-      if (!refreshGit && cached && (options.cachedOnly || now - cached.checkedAt < BRANCH_CACHE_TTL_MS)) {
-        scannedByProject.set(project.id, cached.branches)
-      } else if (!options.cachedOnly) {
-        branchScanTargets.push({ id: project.id, path: project.path, hostId: project.hostId })
-      }
-    }
-
     const gitTargets: { id: string; path: string; hostId: string | null }[] = []
     for (const wsId of assignedActiveIds) {
       const ws = workspaces[wsId]
@@ -902,10 +901,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
 
-    const [freshGit, freshBranches] = await Promise.all([
+    const [freshGit, mergeChecks] = await Promise.all([
       gitTargets.length > 0 ? collectGitStatuses(gitTargets) : Promise.resolve<Record<string, GitRepoStatus | null>>({}),
-      branchScanTargets.length > 0 ? collectLocalBranches(branchScanTargets) : Promise.resolve<Record<string, ScannedLocalBranch[]>>({})
+      options.cachedOnly ? [] : inspectMerges(state.features, projects, state.dispatch?.items, mergeCache)
     ])
+    for (const check of mergeChecks) {
+      const error = mergeErrors.get(mergeKey(check))
+      if (error && check.target?.endsWith('/release') && !check.confirmed) check.mergeError = error
+    }
 
     const checkedAt = Date.now()
     for (const [id, status] of Object.entries(freshGit)) {
@@ -914,77 +917,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         workspaces[id].git = status
       }
     }
-    for (const [projectId, branches] of Object.entries(freshBranches)) {
-      branchCache.set(projectId, { branches, checkedAt })
-      scannedByProject.set(projectId, branches)
-    }
 
     if (!options.cachedOnly) await enrichActiveAgents(workspaces, [...assignedActiveIds])
-
-    // Cross-reference scanned local branches with active worktrees and main repo worktrees.
-    const mainWorkspaceByProject = new Map<string, string | null>()
-    for (const project of projects) {
-      if (project.kind === 'git') {
-        mainWorkspaceByProject.set(project.id, findMainWorkspaceId(project, workspaceList))
-      }
-    }
-
-    const localBranches: LocalBranchSnapshot[] = []
-    for (const project of projects) {
-      if (project.kind !== 'git') continue
-      const scanned = scannedByProject.get(project.id) ?? []
-      const mainWorkspaceId = mainWorkspaceByProject.get(project.id) ?? null
-      for (const item of scanned) {
-        if (isMainlineBranch(item.branch)) continue
-        const key = branchRefKey(project.id, item.branch)
-        const matchedWs = worktreeByProjectBranch.get(key)
-        localBranches.push({
-          key,
-          projectId: project.id,
-          projectName: project.name,
-          hostId: project.hostId,
-          repoPath: project.path,
-          branch: item.branch,
-          lastCommitAt: item.lastCommitAt,
-          checkedOut: Boolean(matchedWs),
-          workspaceId: matchedWs ? matchedWs.id : null,
-          mainWorkspaceId
-        })
-      }
-    }
-
-    localBranches.sort((a, b) => {
-      const aTime = a.lastCommitAt ?? -1
-      const bTime = b.lastCommitAt ?? -1
-      if (aTime !== bTime) return bTime - aTime
-      return a.projectName.localeCompare(b.projectName) || a.branch.localeCompare(b.branch)
-    })
-
-    const autoGroups = discoverAutoGroups(
-      workspaceList.map((ws) => ({
-        id: ws.id,
-        kind: ws.kind,
-        projectId: ws.projectId,
-        projectName: ws.projectName,
-        branch: ws.branch,
-        path: ws.path,
-        lastActivityAt: ws.agent.lastActivityAt
-      })),
-      state.features,
-      localBranches.map((lb) => ({
-        projectId: lb.projectId,
-        projectName: lb.projectName,
-        repoPath: lb.repoPath,
-        branch: lb.branch,
-        lastCommitAt: lb.lastCommitAt,
-        checkedOut: lb.checkedOut,
-        workspaceId: lb.workspaceId
-      }))
-    )
-
-    const unassignedWorkspaces = workspaceList
-      .filter((ws) => ws.kind === 'worktree' && !assignedActiveIds.has(ws.id))
-      .sort((a, b) => a.projectName.localeCompare(b.projectName))
 
     let focus: FocusSummary | null = null
     if (state.focus) {
@@ -1003,12 +937,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     return {
       batchJobs: copyJobs(),
+      ...(mergeChecks.length ? { mergeChecks } : {}),
+      ...(state.dispatch ? { dispatch: state.dispatch } : {}),
+      dispatchError,
       features: state.features,
       workspaces,
-      unassignedWorkspaces,
-      localBranches,
       projects,
-      autoGroups,
       focus,
       focusedWorkspaceId,
       updatedAt: Date.now()
@@ -1019,17 +953,27 @@ export default function activate(orca: OrcaWorkerApi): void {
   let publishSequence = 0
   let lastPublished = 0
   let latestSnapshot: DashboardSnapshot | undefined
+  function notifyPanels(snapshot: DashboardSnapshot) {
+    latestSnapshot = snapshot
+    // Large branch inventories and full reports can exceed the 256 KiB event limit.
+    if (Buffer.byteLength(JSON.stringify(snapshot)) > 250 * 1024) {
+      orca.panels.post('hub.invalidated', { updatedAt: snapshot.updatedAt })
+    } else {
+      orca.panels.post('hub.updated', snapshot)
+    }
+  }
+
   async function publishSnapshot(
-    options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState } = {}
+    options: { refreshGit?: boolean; stateOverride?: FeatureHubStoredState; archiveMerged?: boolean } = {}
   ): Promise<DashboardSnapshot> {
     const sequence = ++publishSequence
     const snapshot = await buildSnapshot(options)
+    if (options.archiveMerged && await archiveMerged(snapshot)) return publishSnapshot()
     if (sequence < lastPublished && latestSnapshot) return latestSnapshot
     await syncStatusBar(snapshot)
     if (sequence < lastPublished && latestSnapshot) return latestSnapshot
     lastPublished = sequence
-    latestSnapshot = snapshot
-    orca.panels.post('hub.updated', snapshot)
+    notifyPanels(snapshot)
     return snapshot
   }
 
@@ -1084,7 +1028,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const wsById = new Map<string, WorkspaceSnapshot>()
     const workspaceList: WorkspaceSnapshot[] = []
-    const worktreeByProjectBranch = new Map<string, WorkspaceSnapshot>()
 
     for (const raw of wsRes.workspaces ?? []) {
       const project = raw.projectId ? projectById.get(raw.projectId) : undefined
@@ -1105,14 +1048,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       wsById.set(ws.id, ws)
       workspaceList.push(ws)
-      if (ws.kind === 'worktree' && ws.projectId && ws.branch) {
-        const key = branchRefKey(ws.projectId, ws.branch)
-        if (!worktreeByProjectBranch.has(key)) {
-          worktreeByProjectBranch.set(key, ws)
-        }
-      }
     }
 
+    const worktreeByProjectBranch = indexWorktreesByBranch(workspaceList)
     const targets: ContextRepoTarget[] = []
     const checkedOutTargets: CrossAgentTargetOption[] = []
     const fallbackTargets: CrossAgentTargetOption[] = []
@@ -1326,8 +1264,383 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // --- Request Handlers ---
 
+  const localCommand = (args: string[]) => botCommand([...args, '--environment', 'local'], 10000)
+
+  async function matchingTerminal(workspaceId: string, sessionId: string) {
+    if (!sessionId || orca.api.minor < 10 || !orca.host.has('agents.list') || !orca.host.has('terminal.focus')) return ''
+    const { agents } = await orca.host.call('agents.list', { workspaceId })
+    const matches = agents.filter(agent => agent.sessionId === sessionId && agent.terminalId)
+    return matches.length === 1 ? matches[0].terminalId ?? '' : ''
+  }
+
+  async function openWorkspaceSession(input: OpenSessionInput) {
+    const { workspaceId, path, branch, uid } = input
+    const listing = await orca.host.call('workspace.list', { includeStatus: false })
+    const ws = listing.workspaces.find(workspace => workspace.id === workspaceId)
+    if (!ws?.path || !path || normalizePathForCompare(ws.path) !== normalizePathForCompare(path) ||
+        normalizeBranchName(ws.branch) !== normalizeBranchName(branch)) {
+      throw workerError('invalid_params', '工作树位置或分支已变化，请刷新看板')
+    }
+
+    const task = uid ? (await loadState(orca.storage)).dispatch?.items.find(item => item.uid === uid) : undefined
+    if (uid && (!task?.location || task.problem || task.missing ||
+        task.location.workspaceId !== ws.id ||
+        normalizePathForCompare(task.location.path) !== normalizePathForCompare(ws.path) ||
+        normalizeBranchName(task.location.branch) !== normalizeBranchName(ws.branch))) {
+      throw workerError('invalid_params', '分发任务的工作树已变化，请刷新看板')
+    }
+
+    const sessionId = task?.attempts[0]?.sessionId ?? ''
+    const terminalId = await matchingTerminal(ws.id, sessionId)
+    if (terminalId) {
+      const { focused } = await orca.host.call('terminal.focus', { terminalId })
+      if (focused) return { message: '已打开原会话' }
+    }
+
+    // Native chat tabs have no terminal handle. Reveal their worktree and name the matching tab.
+    if (!isLocalHost(ws.hostId)) {
+      await orca.host.call('workspace.open', { workspaceId: ws.id })
+      return { message: '已切到远程工作树，请选择会话标签' }
+    }
+    const [selector] = buildWorktreeCliSelectors(ws.id, ws.path)
+    const { agents, truncated } = await localCommand(['agent', 'list', '--worktree', selector])
+    if (!Array.isArray(agents) || truncated !== false || !agents.every(isRecord)) {
+      throw workerError('action_failed', '会话列表未完整返回，请重试')
+    }
+    if (agents.length || terminalId) {
+      const matched = agents.find(agent => sessionId && agent.orcaSessionId === sessionId)
+      const chat = matched ?? (agents.length === 1 ? agents[0] : undefined)
+      await orca.host.call('workspace.open', { workspaceId: ws.id })
+      const title = nonEmptyString(chat?.title)
+      return {
+        message: title ? `已切到工作树，请选择「${title}」会话标签` :
+          '已切到工作树，请选择已有的会话标签'
+      }
+    }
+
+    const launched = await launchAgentWithSurface({
+      workspaceId: ws.id, workspacePath: ws.path, agent: 'codex', surface: 'chat', focus: true
+    }, {
+      host: orca.host, log: orca.log,
+      execOrcaCli: (args, timeout, options) => activeOrcaCliExec([...args, '--environment', 'local'], timeout, options)
+    })
+    return {
+      message: launched.fellBackToTerminal ? launched.message : '已在原工作树打开新的 Codex 会话，历史记录仍在原会话中',
+      warning: launched.fellBackToTerminal
+    }
+  }
+
+  const sessionOpenRequests = new Map<string, {
+    input: OpenSessionInput
+    request: ReturnType<typeof openWorkspaceSession>
+  }>()
+
+  function readBoard(current: FeatureHubStoredState, incremental: boolean) {
+    return readDispatchBoard(localCommand, current.dispatch, incremental, async () => {
+      const listing = await orca.host.call('workspace.list')
+      if (listing.truncated) throw new Error('工作区清单不完整')
+      return listing.workspaces
+    }, matchingTerminal)
+  }
+
+  async function archiveMerged(snapshot: DashboardSnapshot) {
+    if (!snapshot.dispatch || snapshot.dispatchError ||
+        !snapshot.mergeChecks?.some(check => branchConfirmed(check, 'master'))) return false
+    return writeState(async current => {
+      // Git checks run outside the write queue. Discard them after a rebind, edit or undo.
+      if (disposed || !current.dispatch || !isDeepStrictEqual(current.dispatch, snapshot.dispatch)) return false
+      let next = current
+      const at = Date.now()
+      for (const feature of current.features) {
+        if (feature.status === 'archived') continue
+        const checked = snapshot.features.find(f => f.id === feature.id)
+        if (!isDeepStrictEqual(checked, feature)) continue
+        const tasks = current.dispatch.items.filter(t => t.featureId === feature.id)
+        const release = captureRelease(feature, tasks, snapshot, at, true)
+        if (typeof release === 'string') continue
+        const change = updateFeature(next, { id: feature.id, status: 'archived' }, at)
+        change.feature.release = release
+        next = change.state
+      }
+      if (next === current) return false
+      if (next.focus && next.features.some(f => f.id === next.focus?.featureId && f.status === 'archived')) {
+        next = (await exitFocusOnState(next)).state
+      }
+      await saveState(orca.storage, next)
+      return true
+    })
+  }
+
+  async function autoMergeRelease() {
+    mergeErrors.clear()
+    const state = await loadState(orca.storage)
+    if (!state.dispatch) return
+    let projects: ProjectSnapshot[]
+    try {
+      projects = await fetchProjects()
+    } catch (error) {
+      orca.log('release 自动合入无法读取项目：' + normalizeErrorMessage(error))
+      return
+    }
+    const checks = await inspectMerges(state.features, projects, state.dispatch.items, mergeCache)
+    const jobs: { feature: FeatureGroup; path: string; branch: string; staging: MergeCheck }[] = []
+    for (const feature of state.features) {
+      if (feature.status === 'archived' || feature.release) continue
+      const tasks = state.dispatch.items.filter(task => task.featureId === feature.id)
+      const { rows } = deliveryOverview(feature, tasks, checks)
+      for (const row of rows) {
+        const { location, staging } = row
+        if (!location || !staging || staging.confirmed || branchConfirmed(row.check, 'master') || stagingIssue(row)) continue
+        jobs.push({ feature, path: location.path, branch: location.branch, staging })
+      }
+    }
+    if (!jobs.length) return
+    await runBoundedPool(jobs, 4, async ({ feature, path, branch, staging }) => {
+      if (disposed) return
+      try {
+        const result = await mergeIntoRelease(path, branch, staging, () => writeState(async current =>
+          !disposed && isDeepStrictEqual(current.dispatch, state.dispatch) &&
+          isDeepStrictEqual(current.features.find(f => f.id === feature.id), feature)))
+        if (result.status === 'failed' || result.status === 'skipped') mergeErrors.set(mergeKey(staging), result.reason)
+        if (result.status === 'failed') orca.log(`release 自动合入失败 · ${feature.name} · ${staging.projectId} · ${result.reason}`)
+      } catch (error) {
+        mergeErrors.set(mergeKey(staging), '自动合入 release 失败')
+        orca.log(`release 自动合入失败 · ${feature.name} · ${staging.projectId} · ${normalizeErrorMessage(error)}`)
+      }
+    })
+    // Re-read remote tips after a push, including an ambiguous timeout.
+    mergeCache.clear()
+  }
+
+  async function syncDispatch(incremental: boolean) {
+    const current = await loadState(orca.storage)
+    try {
+      const board = await readBoard(current, incremental)
+      await writeState(async latest => {
+        if (!disposed) await saveState(orca.storage, mergeBoard(latest, board))
+      })
+      dispatchError = ''
+    } catch (error) {
+      dispatchError = normalizeErrorMessage(error).slice(0, 250)
+      return publishSnapshot()
+    }
+    if (incremental || disposed) return publishSnapshot()
+    mergeCache.clear()
+    await autoMergeRelease()
+    gitCache.clear()
+    return publishSnapshot({ archiveMerged: true })
+  }
+
+  async function refreshDispatch(incremental: boolean): Promise<DashboardSnapshot> {
+    // An incremental read may have skipped older projects. Never use it as a full scan.
+    if (syncInFlight && !incremental && syncingIncremental) {
+      await syncInFlight.catch(() => undefined)
+    }
+    if (disposed) throw new Error('看板已停用')
+    if (!syncInFlight) {
+      syncingIncremental = incremental
+      syncInFlight = syncDispatch(incremental).finally(() => { syncInFlight = undefined })
+    }
+    return syncInFlight
+  }
+
+  // Remote merges need not generate a local workspace event.
+  async function pollActiveDispatch() {
+    if (disposed || (syncInFlight && !syncingIncremental)) return
+    const state = await loadState(orca.storage)
+    const active = new Set(state.features.filter(f => f.status !== 'archived').map(f => f.id))
+    if (!disposed && state.dispatch?.items.some(item => active.has(item.featureId))) {
+      await refreshDispatch(false)
+    }
+  }
+
+  const mergeTimer = setInterval(() => pollActiveDispatch().catch(error => orca.log(normalizeErrorMessage(error))),
+    5 * 60 * 1000)
+
+  function scheduleDispatch() {
+    if (!syncActive || disposed) return
+    clearTimeout(syncTimer)
+    syncTimer = setTimeout(() => {
+      if (syncInFlight) {
+        scheduleDispatch()
+        return
+      }
+      void refreshDispatch(true).catch(error => orca.log(normalizeErrorMessage(error)))
+    }, 1200)
+  }
+
+  const drafts = new Map<string, IntegrationDraft>()
+  async function syncBeforeAction() {
+    if (syncInFlight) await syncInFlight
+    const snapshot = await refreshDispatch(false)
+    if (snapshot.dispatchError || disposed) throw new Error('分发数据过期，请先刷新')
+    return snapshot
+  }
+
+  function saveReceipt(state: FeatureHubStoredState, featureId: string, receipt: IntegrationReceipt) {
+    const features = state.features.map(feature => feature.id === featureId
+      ? { ...feature, integration: { ...receipt } } : feature)
+    return saveState(orca.storage, { ...state, features })
+  }
+
+  function sendDraft(draft: IntegrationDraft) {
+    return writeState(current => sendIntegration(current, draft, localCommand,
+      record => saveReceipt(current, draft.input.featureId, record)))
+  }
+
+  disposables.push(
+    orca.panels.handle('delivery.head', async input => {
+      const { location } = selectedProject(await loadState(orca.storage), input)
+      return deliveryHead(localRepo(await fetchProjects(), input.projectId), location.branch)
+    }),
+    orca.panels.handle('delivery.record', async input => {
+      await syncBeforeAction()
+      await writeState(async state => {
+        const { feature, row, location } = selectedProject(state, input)
+        const { entry } = input
+        if (entry.kind !== 'acceptance' && entry.kind !== 'pin') throw new Error('未知的交付记录类型')
+        const data = entry.kind === 'acceptance' ? acceptanceRecord(entry) :
+          await verifyPin(localRepo(await fetchProjects(), row.id), location.branch, entry)
+        const next = appendRecord(state, feature, {
+          ...data, projectId: row.id, projectName: row.name, basis: row.selection.basis,
+          at: Math.max(Date.now(), row.selection.lastRecordAt + 1)
+        })
+        await saveState(orca.storage, next)
+      })
+      return publishSnapshot()
+    }),
+    orca.panels.handle('daily.summary', async input => {
+      // A scheduled report may run with the sidebar closed. Refresh in memory only.
+      const saved = await loadState(orca.storage)
+      let state = saved
+      let warning = ''
+      try {
+        state = mergeBoard(saved, await readBoard(saved, false))
+      } catch {
+        warning = saved.dispatch ? '分发读取失败，使用上次同步快照' : '分发读取失败，暂无快照'
+      }
+      const projects = await fetchProjects().catch(() => [])
+      const checks = await inspectMerges(state.features, projects, state.dispatch?.items)
+      return dailySummary(state, checks, warning, Date.now(), input?.view)
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('integration.start', async ({ featureId, previousToken }) => {
+      await syncBeforeAction()
+      const state = await loadState(orca.storage)
+      const feature = state.features.find(f => f.id === featureId)
+      if (feature?.integration?.token !== previousToken) {
+        throw workerError('invalid_params', '联调会话已更新，请刷新看板')
+      }
+      const tasks = state.dispatch?.items.filter(task => task.featureId === featureId) ?? []
+      const draft = await previewIntegration(state, {
+        featureId, projectIds: [...integrationProjects(tasks).keys()], newChat: true
+      }, localCommand, activeOrcaCliExec)
+      const receipt = await sendDraft(draft)
+      let opened = false
+      if (receipt.status === 'sent' && receipt.chatId) {
+        try {
+          await openIntegrationChat(localCommand, draft.preview.botName, receipt.chatId)
+          opened = true
+        } catch (error) {
+          // The receipt is durable. A focus failure must not turn into a second send.
+          orca.log(normalizeErrorMessage(error))
+        }
+      }
+      await publishSnapshot()
+      return { receipt, opened }
+    }),
+    orca.panels.handle('integration.preview', async input => {
+      drafts.delete(input.featureId)
+      await syncBeforeAction()
+      const state = await loadState(orca.storage)
+      const draft = await previewIntegration(state, input, localCommand, activeOrcaCliExec)
+      drafts.set(input.featureId, draft)
+      return draft.preview
+    }),
+    orca.panels.handle('integration.send', async ({ featureId, token }) => {
+      const draft = drafts.get(featureId)
+      if (!draft || draft.preview.token !== token) throw new Error('联调预览已失效或已使用，请核对发送记录')
+      drafts.delete(featureId)
+      await syncBeforeAction()
+      const receipt = await sendDraft(draft)
+      await publishSnapshot()
+      return receipt
+    }),
+    orca.panels.handle('integration.check', async ({ featureId }) => {
+      const receipt = await writeState(async current => {
+        const record = await inspectIntegration(current, featureId, localCommand, false)
+        await saveReceipt(current, featureId, record)
+        return record
+      })
+      await publishSnapshot()
+      return receipt
+    }),
+    orca.panels.handle('integration.result', async ({ featureId, token }) => {
+      return readIntegrationResult(await loadState(orca.storage), featureId, token, localCommand)
+    }),
+    orca.panels.handle('integration.open', async ({ featureId }) => {
+      await inspectIntegration(await loadState(orca.storage), featureId, localCommand, true)
+      return { opened: true }
+    })
+  )
+
+  disposables.push(
+    orca.panels.handle('dispatch.sync', async () => {
+      syncActive = true
+      clearTimeout(syncTimer)
+      return refreshDispatch(false)
+    }),
+    orca.panels.handle('dispatch.bind', async input => {
+      await writeState(async current => saveState(orca.storage, changeBinding(current, input)))
+      return publishSnapshot()
+    }),
+    orca.panels.handle('dispatch.open', async input => {
+      const board = (await loadState(orca.storage)).dispatch
+      const item = board?.items.find(task => task.uid === input.uid)
+      if (!item || !board) throw workerError('invalid_params', '请刷新分发任务')
+      if (input.target === 'source' && item.chatId) {
+        const bot = await sourceBot(localCommand, board.botId)
+        await localCommand(['bot', 'chats', 'open', item.chatId, '--bot', bot.botName, '--focus'])
+        return { opened: true }
+      }
+      if (input.target === 'session' && item.location && !item.problem && item.terminalId) {
+        const terminalId = await matchingTerminal(item.location.workspaceId, item.attempts[0]?.sessionId)
+        if (terminalId && terminalId === item.terminalId) {
+          const result = await orca.host.call('terminal.focus', { terminalId })
+          if (result.focused) return { opened: true }
+        }
+      }
+      throw workerError('action_failed', '原会话已不可用，请打开工作树或分发会话')
+    }),
+    { dispose: () => {
+      disposed = true
+      clearTimeout(syncTimer)
+      clearInterval(mergeTimer)
+    } }
+  )
+
+  disposables.push(
+    orca.panels.handle('session.open', async input => {
+      const pending = sessionOpenRequests.get(input.workspaceId)
+      if (pending) {
+        if (isDeepStrictEqual(pending.input, input)) return pending.request
+        throw workerError('action_failed', '该工作树正在打开其他会话，请稍后重试')
+      }
+      const request = openWorkspaceSession(input)
+      sessionOpenRequests.set(input.workspaceId, { input, request })
+      try {
+        return await request
+      } finally {
+        sessionOpenRequests.delete(input.workspaceId)
+      }
+    })
+  )
+
   disposables.push(
     orca.panels.handle('hub.snapshot', async (input) => {
+      if (input?.published && latestSnapshot) return latestSnapshot
       const snapshot = await buildSnapshot({ refreshGit: Boolean(input?.refreshGit) })
       await syncStatusBar(snapshot)
       return snapshot
@@ -1352,22 +1665,50 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
+  async function saveFeatureUpdate(change: ReturnType<typeof updateFeature>) {
+    let { state: nextState, feature } = change
+    if (feature.status === 'archived' && nextState.focus?.featureId === feature.id) {
+      ;({ state: nextState } = await exitFocusOnState(nextState))
+    }
+    await saveState(orca.storage, nextState)
+    return { nextState, feature }
+  }
+
   disposables.push(
+    orca.panels.handle('feature.release', async ({ id, updatedAt, taskIds }) => {
+      if (!Array.isArray(taskIds) || !taskIds.every(uid => typeof uid === 'string')) {
+        throw workerError('invalid_params', '缺少需求任务列表')
+      }
+      // A production confirmation must not reuse cached remote tips or an incremental sync.
+      const fresh = taskIds.length ? await syncBeforeAction() : undefined
+      await writeState(async current => {
+        const previous = current.features.find(feature => feature.id === id)
+        if (previous?.release) return
+        const tasks = current.dispatch?.items.filter(task => task.featureId === id) ?? []
+        const expected = new Set(taskIds)
+        if (!previous || previous.status === 'archived' || previous.updatedAt !== updatedAt ||
+            tasks.length !== expected.size || tasks.some(task => !expected.has(task.uid)) ||
+            (fresh && fresh.dispatch?.syncedAt !== current.dispatch?.syncedAt)) {
+          throw workerError('invalid_params', '需求或关联任务已变化，请刷新看板')
+        }
+        const now = Date.now()
+        const release = captureRelease(previous, tasks, fresh, now)
+        if (typeof release === 'string') throw workerError('invalid_params', release)
+        const change = updateFeature(current, { id, status: 'archived' }, now)
+        change.feature.release = release
+        await saveFeatureUpdate(change)
+      })
+      return publishSnapshot()
+    }),
     orca.panels.handle('feature.update', async (input) => {
       const { nextState, feature } = await writeState(async current => {
-        let nextState: FeatureHubStoredState
-        let feature
+        let change
         try {
-          ;({ state: nextState, feature } = updateFeature(current, input))
+          change = updateFeature(current, input)
         } catch (error) {
           throw workerError('invalid_params', normalizeErrorMessage(error))
         }
-        // If archiving the currently focused feature, exit focus mode cleanly.
-        if (feature.status === 'archived' && nextState.focus?.featureId === feature.id) {
-          ;({ state: nextState } = await exitFocusOnState(nextState))
-        }
-        await saveState(orca.storage, nextState)
-        return { nextState, feature }
+        return saveFeatureUpdate(change)
       })
       const snapshot = await publishSnapshot({ refreshGit: false, stateOverride: nextState })
       return { feature, snapshot }
@@ -1406,7 +1747,6 @@ export default function activate(orca: OrcaWorkerApi): void {
               current = detachWorkspaceFromFeature(current, input.id, target.workspaceId).state
               await saveState(orca.storage, current)
               gitCache.delete(target.workspaceId)
-              branchCache.delete(target.projectId)
               attemptedPath = ''
             }
           } catch (error) {
@@ -1542,40 +1882,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   )
 
   disposables.push(
-    orca.panels.handle('feature.applyAutoGroup', async (input) => {
-      const workspaceIds = Array.isArray(input.workspaceIds) ? input.workspaceIds : []
-      const branchRefs = Array.isArray(input.branchRefs) ? input.branchRefs : []
-      if (workspaceIds.length === 0 && branchRefs.length === 0) {
-        throw workerError('invalid_params', '请选择至少一个工作区或本地分支')
-      }
-      const { nextState, feature } = await writeState(async current => {
-        let nextState: FeatureHubStoredState
-        let feature
-        try {
-          if (input.targetFeatureId) {
-            ;({ state: nextState, feature } = attachItemsToFeature(current, input.targetFeatureId, {
-              workspaceIds,
-              branchRefs
-            }))
-          } else {
-            ;({ state: nextState, feature } = createFeature(current, {
-              name: input.name,
-              workspaceIds,
-              branchRefs
-            }))
-          }
-        } catch (error) {
-          throw workerError('invalid_params', normalizeErrorMessage(error))
-        }
-        await saveState(orca.storage, nextState)
-        return { nextState, feature }
-      })
-      const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: nextState })
-      return { feature, snapshot }
-    })
-  )
-
-  disposables.push(
     orca.panels.handle('branch.checkout', async (input) => {
       const projectId = input.projectId?.trim()
       const branch = normalizeBranchName(input.branch)
@@ -1618,8 +1924,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       }))
       const mainWorkspaceId = findMainWorkspaceId(project, rawWorkspaces)
 
-      // Invalidate caches for this repository so refreshed snapshot reflects the new checkout.
-      branchCache.delete(project.id)
       if (mainWorkspaceId) {
         gitCache.delete(mainWorkspaceId)
       }
@@ -1694,7 +1998,6 @@ export default function activate(orca: OrcaWorkerApi): void {
         await saveState(orca.storage, nextState)
         return { nextState, feature }
       })
-      branchCache.delete(project.id)
       const snapshot = await publishSnapshot({ refreshGit: true, stateOverride: nextState })
       return { workspaceId: created.workspaceId, feature, snapshot }
     })
@@ -1805,7 +2108,6 @@ export default function activate(orca: OrcaWorkerApi): void {
               ...(project.hostId ? { hostId: project.hostId } : {}),
               ...(baseBranch ? { baseBranch } : {})
             })).workspaceId
-            branchCache.delete(projectId)
             await writeState(async current => {
               const { state } = attachItemsToFeature(current, feature.id, { workspaceIds: [workspaceId] })
               await saveState(orca.storage, state)
@@ -1832,8 +2134,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       snapshot.batchJobs = copyJobs()
       lastPublished = ++publishSequence
-      latestSnapshot = snapshot
-      orca.panels.post('hub.updated', snapshot)
+      notifyPanels(snapshot)
       pump()
       return { jobId, feature, results: results.map(r => ({ ...r })), snapshot }
     })
@@ -2014,6 +2315,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const requestedSurface = isBot ? 'bot' : normalizeSurfaceParam(input.surface)
 
       const current = await loadState(orca.storage)
+      if (isBot && current.dispatch?.items.some(item => item.featureId === featureId)) {
+        throw workerError('invalid_params', '请点击需求卡的「跨仓联调」新建专属会话')
+      }
       const feature = current.features.find((f) => f.id === featureId)
       if (!feature) {
         throw workerError('invalid_params', `未找到需求: ${featureId}`)
@@ -2238,6 +2542,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   // --- Event Subscriptions ---
 
   async function handleEventRefresh(refreshGit: boolean): Promise<void> {
+    scheduleDispatch()
     if (inFlightRefresh) {
       await inFlightRefresh.catch(() => undefined)
     }
@@ -2252,7 +2557,6 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   disposables.push(
     orca.events.on('workspace.created', async () => {
-      branchCache.clear()
       await handleEventRefresh(true)
     })
   )
@@ -2269,7 +2573,6 @@ export default function activate(orca: OrcaWorkerApi): void {
       for (const id of idsToRemove) {
         gitCache.delete(id)
       }
-      branchCache.clear()
       await writeState(async current => {
         const { state: nextState, changed } = removeWorkspaceFromAllFeatures(current, idsToRemove)
         if (changed) {

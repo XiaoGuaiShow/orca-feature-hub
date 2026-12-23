@@ -24,7 +24,7 @@ export type BotInfo = {
   specialty: string | null
 }
 
-export interface FeatureCrossAgent {
+export type FeatureCrossAgent = {
   workspaceId: string
   terminalId: string | null
   agent: string
@@ -39,6 +39,11 @@ export interface FeatureCrossAgent {
 
 export type FeatureGroup = {
   id: string
+  integration?: IntegrationReceipt
+  delivery?: DeliveryRecord[]
+  archivedAt?: number
+  release?: ReleaseSnapshot
+  reopenedRevision?: string
   name: string
   status: FeatureStatus
   notes: string
@@ -64,10 +69,185 @@ export type FeatureHubStoredState = {
   version: 1
   features: FeatureGroup[]
   focus: FocusState | null
+  dispatch?: DispatchBoard
+}
+
+export type DispatchAttempt = {
+  ref: string
+  latestRef?: string
+  dispatchedAt?: number
+  treeCreatedBefore?: number
+  state: string
+  startedAt: number
+  subject: string
+  body: string
+  reason: string
+  treeId: string
+  sessionId: string
+  settled: boolean
+  historical?: boolean
+}
+
+export type TaskLocation = {
+  workspaceId: string
+  instance: string
+  dispatchRef?: string
+  baseRef?: string
+  projectId?: string
+  project: string
+  branch: string
+  path: string
+}
+
+export type DispatchTask = {
+  uid: string
+  number: number
+  title: string
+  description: string
+  doneMeans: string
+  status: string
+  chatId: string
+  home: boolean
+  revision: string
+  changedAt: number
+  requirement: string
+  attempts: DispatchAttempt[]
+  location: TaskLocation | null
+  problem: string
+  conflict?: string
+  missing?: boolean
+  terminalId: string
+  featureId: string
+  binding: 'auto' | 'manual' | 'ignored' | 'detached'
+}
+
+export type DispatchBoard = {
+  botId: string
+  botName: string
+  syncedAt: number
+  items: DispatchTask[]
+  managed: { featureId: string; workspaceId: string }[]
+}
+
+export type DispatchBinding = {
+  uid: string
+  action: 'ignore' | 'detach' | 'auto' | 'bind' | 'create'
+  target?: string
+}
+
+export type IntegrationOptions = {
+  featureId: string
+  projectIds: string[]
+  includeConversations?: boolean
+  newChat?: boolean
+  checks?: string
+}
+
+export type IntegrationPreview = {
+  featureId: string
+  token: string
+  botName: string
+  chatId: string
+  chatTitle?: string
+  subject: string
+  projects: string[]
+  body: string
+}
+
+export type IntegrationReceipt = {
+  token: string
+  requestId?: string
+  previousChatIds?: string[]
+  botId: string
+  chatId: string
+  subject: string
+  startedAt: number
+  status: 'pending' | 'sent'
+}
+
+export type Acceptance = {
+  kind: 'acceptance'
+  result: 'pending' | 'passed' | 'failed' | 'blocked'
+  evidence: string
+  next: string
+}
+
+export type DeliveryPin = {
+  kind: 'pin'
+  commit: string
+  target: string
+  reviewUrl: string
+}
+
+export type DeliveryRecord = {
+  projectId: string
+  projectName: string
+  basis: string
+  at: number
+} & (Acceptance | (DeliveryPin & { branch: string }))
+
+export type DeliverySelection = {
+  featureId: string
+  projectId: string
+  basis: string
+  lastRecordAt: number
+}
+
+export type MergeCheck = {
+  featureId: string
+  projectId: string
+  pinnedAt: number
+  checkedAt: number
+  targetCommit: string
+  target?: string
+  sourceCommit?: string
+  remote?: boolean
+  mergedAt?: number
+  confirmed: boolean
+  reason: string
+  mergeError?: string
+}
+
+export type ProjectOutcome = {
+  id: string
+  name: string
+  result: Acceptance['result'] | 'partial'
+  acceptanceLabel: string
+  evidence: string
+  mergeLabel: string
+  check?: MergeCheck
+  staging?: MergeCheck
+  dirtyCount?: number
+  problem: string
+}
+
+export type ReleaseSnapshot = {
+  at: number
+  automatic?: boolean
+  previousStatus: Exclude<FeatureStatus, 'archived'>
+  projects: ProjectOutcome[]
+  scope: string
+  warning: string
+}
+
+export type DailySummary = {
+  date: string
+  syncedAt: number
+  warning: string
+  features: {
+    id: string
+    name: string
+    today: string[]
+    blockers: string[]
+    acceptance: string
+    merge: string
+    next: string[]
+  }[]
 }
 
 export type GitRepoStatus = {
   dirtyCount: number
+  gateReportCount?: number
   ahead: number | null
   behind: number | null
   error: string | null
@@ -82,6 +262,13 @@ export type AgentSummary = {
   lastActivityAt: number | null
   activeAgentName: string | null
   activeAgentTitle: string | null
+}
+
+export type OpenSessionInput = {
+  workspaceId: string
+  path: string
+  branch: string | null
+  uid?: string
 }
 
 export type WorkspaceSnapshot = {
@@ -107,50 +294,6 @@ export type ProjectSnapshot = {
   hidden: boolean
 }
 
-export type LocalBranchSnapshot = {
-  key: string
-  projectId: string
-  projectName: string
-  hostId: string | null
-  repoPath: string
-  branch: string
-  lastCommitAt: number | null
-  checkedOut: boolean
-  workspaceId: string | null
-  mainWorkspaceId: string | null
-}
-
-export type AutoGroupWorkspaceRef = {
-  id: string
-  projectId: string | null
-  projectName: string
-  branch: string
-  path: string
-  lastActivityAt: number | null
-}
-
-export type AutoGroupBranchRef = {
-  projectId: string
-  projectName: string
-  branch: string
-  repoPath: string
-  lastCommitAt: number | null
-}
-
-export type AutoGroupCandidate = {
-  key: string
-  suggestedName: string
-  branchDisplay: string
-  repoCount: number
-  latestActivityAt: number | null
-  workspaceIds: string[]
-  workspaces: AutoGroupWorkspaceRef[]
-  branchRefs: FeatureBranchRef[]
-  localBranches: AutoGroupBranchRef[]
-  matchedFeatureId: string | null
-  matchedFeatureName: string | null
-}
-
 export type FocusSummary = {
   featureId: string
   featureName: string
@@ -166,13 +309,13 @@ export type BatchJob = {
 }
 
 export type DashboardSnapshot = {
+  mergeChecks?: MergeCheck[]
+  dispatch?: DispatchBoard
+  dispatchError?: string
   batchJobs?: BatchJob[]
   features: FeatureGroup[]
   workspaces: Record<string, WorkspaceSnapshot>
-  unassignedWorkspaces: WorkspaceSnapshot[]
-  localBranches: LocalBranchSnapshot[]
   projects: ProjectSnapshot[]
-  autoGroups: AutoGroupCandidate[]
   focus: FocusSummary | null
   focusedWorkspaceId: string | null
   updatedAt: number
@@ -265,8 +408,60 @@ export type ClearCrossAgentResult = {
 
 declare module 'orca' {
   interface PluginRequests {
+    'delivery.head': {
+      input: DeliverySelection
+      output: { branch: string; commit: string }
+    }
+    'delivery.record': {
+      input: DeliverySelection & { entry: Acceptance | DeliveryPin }
+      output: DashboardSnapshot
+    }
+    'daily.summary': {
+      input: { view: 'panel' } | undefined
+      output: DailySummary
+    }
+    'integration.start': {
+      input: { featureId: string; previousToken?: string }
+      output: { receipt: IntegrationReceipt; opened: boolean }
+    }
+    'integration.preview': {
+      input: IntegrationOptions
+      output: IntegrationPreview
+    }
+    'integration.send': {
+      input: { featureId: string; token: string }
+      output: IntegrationReceipt
+    }
+    'integration.check': {
+      input: { featureId: string }
+      output: IntegrationReceipt
+    }
+    'integration.result': {
+      input: { featureId: string; token: string }
+      output: { token: string; body: string }
+    }
+    'integration.open': {
+      input: { featureId: string }
+      output: { opened: boolean }
+    }
+    'dispatch.sync': {
+      input: undefined
+      output: DashboardSnapshot
+    }
+    'dispatch.bind': {
+      input: DispatchBinding
+      output: DashboardSnapshot
+    }
+    'dispatch.open': {
+      input: { uid: string; target: 'source' | 'session' }
+      output: { opened: boolean }
+    }
+    'session.open': {
+      input: OpenSessionInput
+      output: { message: string; warning?: boolean }
+    }
     'hub.snapshot': {
-      input: { refreshGit?: boolean } | undefined
+      input: { refreshGit?: boolean; published?: boolean } | undefined
       output: DashboardSnapshot
     }
     'feature.create': {
@@ -279,6 +474,10 @@ declare module 'orca' {
         mrLinks?: { label: string; url: string }[]
       }
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
+    }
+    'feature.release': {
+      input: { id: string; updatedAt: number; taskIds: string[] }
+      output: DashboardSnapshot
     }
     'feature.update': {
       input: {
@@ -319,15 +518,6 @@ declare module 'orca' {
     }
     'feature.removeMrLink': {
       input: { featureId: string; linkId: string }
-      output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
-    }
-    'feature.applyAutoGroup': {
-      input: {
-        name: string
-        workspaceIds?: string[]
-        branchRefs?: FeatureBranchRef[]
-        targetFeatureId?: string
-      }
       output: { feature: FeatureGroup; snapshot: DashboardSnapshot }
     }
     'branch.checkout': {
@@ -402,5 +592,6 @@ declare module 'orca' {
 
   interface PluginPanelEvents {
     'hub.updated': DashboardSnapshot
+    'hub.invalidated': { updatedAt: number }
   }
 }

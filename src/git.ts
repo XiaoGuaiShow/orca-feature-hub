@@ -1,4 +1,4 @@
-// Live local Git status inspection, local branch scanning, and safe branch checkout
+// Live local Git status inspection and safe branch checkout
 // with timeout, concurrency limit, and graceful degradation.
 import { execFile } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -28,11 +28,6 @@ export type GitTarget = {
   hostId: string | null
 }
 
-export type ScannedLocalBranch = {
-  branch: string
-  lastCommitAt: number | null
-}
-
 export type SafeCheckoutResult =
   | { ok: true }
   | {
@@ -48,7 +43,8 @@ const DEFAULT_CONCURRENCY = 6
 export function defaultExecGit(
   args: readonly string[],
   cwd: string,
-  timeoutMs: number
+  timeoutMs: number,
+  env?: NodeJS.ProcessEnv
 ): Promise<GitExecResult> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -56,6 +52,7 @@ export function defaultExecGit(
       [...args],
       {
         cwd,
+        env,
         timeout: timeoutMs,
         windowsHide: true,
         maxBuffer: 1024 * 1024
@@ -69,6 +66,12 @@ export function defaultExecGit(
       }
     )
   })
+}
+
+// Both porcelain formats use a distinct prefix for untracked files. Tracked
+// changes, including changes to a previously committed report, must still block.
+export function untrackedGateReport(line: string) {
+  return /^\?\?? \.openclaw\/tasks\/task_[0-9a-f]{12}\/gate-result\.md$/.test(line)
 }
 
 /** Counts modified, staged, and untracked entries from `git status --porcelain`. */
@@ -101,35 +104,6 @@ export function parseAheadBehind(stdout: string): { ahead: number; behind: numbe
   return { ahead, behind }
 }
 
-/**
- * Parses `git for-each-ref --format=%(refname:short)%09%(committerdate:unix) refs/heads`.
- */
-export function parseLocalBranches(stdout: string): ScannedLocalBranch[] {
-  if (!stdout) return []
-  const seen = new Set<string>()
-  const branches: ScannedLocalBranch[] = []
-  for (const rawLine of stdout.split(/\r?\n/)) {
-    if (!rawLine.trim()) continue
-    const tabIdx = rawLine.lastIndexOf('\t')
-    const rawBranch = (tabIdx >= 0 ? rawLine.slice(0, tabIdx) : rawLine)
-      .trim()
-      .replace(/^refs\/heads\//i, '')
-    if (!rawBranch || seen.has(rawBranch)) continue
-    seen.add(rawBranch)
-
-    let lastCommitAt: number | null = null
-    if (tabIdx >= 0) {
-      const tsStr = rawLine.slice(tabIdx + 1).trim()
-      const unixSec = Number.parseInt(tsStr, 10)
-      if (Number.isFinite(unixSec) && unixSec > 0) {
-        lastCommitAt = unixSec * 1000
-      }
-    }
-    branches.push({ branch: rawBranch, lastCommitAt })
-  }
-  return branches
-}
-
 export function isLocalHost(hostId: string | null | undefined): boolean {
   return hostId === null || hostId === undefined || hostId === '' || hostId === 'local'
 }
@@ -141,7 +115,7 @@ function formatErrorMessage(error: unknown): string {
   return String(error || 'git error')
 }
 
-async function runBoundedPool<T>(
+export async function runBoundedPool<T>(
   items: readonly T[],
   concurrency: number,
   worker: (item: T) => Promise<void>
@@ -177,9 +151,11 @@ export async function getWorkspaceGitStatus(
   const execGit = options.execGit ?? defaultExecGit
 
   let dirtyCount = 0
+  let gateReportCount = 0
   try {
-    const statusResult = await execGit(['status', '--porcelain'], cwd, timeoutMs)
+    const statusResult = await execGit(['status', '--porcelain', '--untracked-files=all'], cwd, timeoutMs)
     dirtyCount = parsePorcelainDirtyCount(statusResult.stdout)
+    gateReportCount = statusResult.stdout.split(/\r?\n/).filter(untrackedGateReport).length
   } catch (error) {
     return {
       dirtyCount: 0,
@@ -208,6 +184,7 @@ export async function getWorkspaceGitStatus(
 
   return {
     dirtyCount,
+    ...(gateReportCount ? { gateReportCount } : {}),
     ahead,
     behind,
     error: null
@@ -241,57 +218,6 @@ export async function collectGitStatuses(
         behind: null,
         error: formatErrorMessage(error)
       }
-    }
-  })
-  return results
-}
-
-/** Lists local Git branches (`refs/heads`) in one repository, degrading gracefully on errors. */
-export async function listLocalBranches(
-  cwd: string,
-  options: GitInspectOptions = {}
-): Promise<ScannedLocalBranch[]> {
-  const pathExists = options.pathExists ?? existsSync
-  if (!cwd || !pathExists(cwd)) {
-    return []
-  }
-  const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
-  const execGit = options.execGit ?? defaultExecGit
-
-  try {
-    const result = await execGit(
-      ['for-each-ref', '--format=%(refname:short)%09%(committerdate:unix)', 'refs/heads'],
-      cwd,
-      timeoutMs
-    )
-    return parseLocalBranches(result.stdout)
-  } catch {
-    return []
-  }
-}
-
-/** Scans local Git branches across multiple local repositories with bounded concurrency. */
-export async function collectLocalBranches(
-  targets: readonly GitTarget[],
-  options: GitInspectOptions = {}
-): Promise<Record<string, ScannedLocalBranch[]>> {
-  const results: Record<string, ScannedLocalBranch[]> = {}
-  const localTargets = targets.filter((t) => isLocalHost(t.hostId))
-  for (const target of targets) {
-    if (!isLocalHost(target.hostId)) {
-      results[target.id] = []
-    }
-  }
-  if (localTargets.length === 0) {
-    return results
-  }
-
-  const concurrency = Math.max(1, options.concurrency ?? DEFAULT_CONCURRENCY)
-  await runBoundedPool(localTargets, concurrency, async (target) => {
-    try {
-      results[target.id] = await listLocalBranches(target.path, options)
-    } catch {
-      results[target.id] = []
     }
   })
   return results

@@ -54,6 +54,8 @@ export type CreateOrcaCliExecutorOptions = ResolveOrcaCliOptions & {
 
 export type ContextRepoTarget = {
   key: string
+  /** Dispatch previews require the original checkout and allow only the linked sessions. */
+  dispatch?: { sessionIds: string[] }
   projectId: string | null
   projectName: string
   workspaceId: string | null
@@ -73,6 +75,7 @@ export type RepoGitContext = {
 
 export type RepoConversationSummary = {
   agentType: string
+  sessionId?: string
   title: string
   prompt: string
   lastAssistantMessage: string
@@ -604,8 +607,15 @@ export async function collectRepoGitContext(
   // Verify branch ref exists (for checked-out repos, fall back to HEAD if needed).
   let effectiveBranch = branchRef
   try {
+    if (target.dispatch) {
+      const head = await execGit(['branch', '--show-current'], target.path, timeoutMs)
+      if (head.stdout.trim() !== branchRef) throw new Error('工作树分支已变化')
+    }
     await execGit(['rev-parse', '--verify', '--quiet', effectiveBranch], target.path, timeoutMs)
   } catch {
+    if (target.dispatch) {
+      return { baseRef: null, commits: [], diffStat: [], uncommittedFiles: [], error: '无法核实工作树分支' }
+    }
     if (target.checkedOut && effectiveBranch !== 'HEAD') {
       try {
         await execGit(['rev-parse', '--verify', '--quiet', 'HEAD'], target.path, timeoutMs)
@@ -661,6 +671,7 @@ export async function collectRepoGitContext(
     }
   }
 
+  const problems: string[] = []
   let diffStat: string[] = []
   if (baseRef) {
     try {
@@ -671,7 +682,7 @@ export async function collectRepoGitContext(
       )
       diffStat = capLines(diffRes.stdout, MAX_DIFF_STAT_LINES)
     } catch {
-      diffStat = []
+      if (target.dispatch) problems.push('无法读取分支差异')
     }
   }
 
@@ -681,7 +692,7 @@ export async function collectRepoGitContext(
       const statusRes = await execGit(['status', '--short'], target.path, timeoutMs)
       uncommittedFiles = capLines(statusRes.stdout, MAX_STATUS_LINES)
     } catch {
-      uncommittedFiles = []
+      if (target.dispatch) problems.push('无法读取工作树改动')
     }
   }
 
@@ -690,7 +701,7 @@ export async function collectRepoGitContext(
     commits,
     diffStat,
     uncommittedFiles,
-    error: null
+    error: problems.join('，') || null
   }
 }
 
@@ -758,6 +769,7 @@ export function parseOrcaWorktreePsJson(rawOutput: string): ParsedWorktreePsEntr
 
       agents.push({
         agentType,
+        ...(typeof rawAgent.orcaSessionId === 'string' ? { sessionId: rawAgent.orcaSessionId } : {}),
         title: rawTitle ? truncateText(rawTitle, MAX_TITLE_CHARS) : '',
         prompt: rawPrompt ? truncateText(rawPrompt, MAX_PROMPT_CHARS) : '',
         lastAssistantMessage: rawLastMsg ? truncateText(rawLastMsg, MAX_ASSISTANT_CHARS) : '',
@@ -821,6 +833,7 @@ export async function collectOrcaConversations(
         targetPath && entry.path && normalizeContextPath(entry.path) === targetPath
       )
       if (!idMatch && !pathMatch) continue
+      if (target.dispatch && (!pathMatch || entry.branch !== targetBranch)) continue
 
       // For un-checked-out branch refs, avoid pulling conversations from a different branch
       // checked out in the main repository directory.
@@ -829,6 +842,7 @@ export async function collectOrcaConversations(
       }
 
       for (const agent of entry.agents) {
+        if (target.dispatch && (!agent.sessionId || !target.dispatch.sessionIds.includes(agent.sessionId))) continue
         const sig = `${agent.agentType}|${agent.title}|${agent.updatedAt ?? ''}|${agent.prompt.slice(0, 40)}`
         if (seenSignature.has(sig)) continue
         seenSignature.add(sig)
