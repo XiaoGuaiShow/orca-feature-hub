@@ -25,6 +25,7 @@ import {
   Tabs,
   Text,
   Textarea,
+  Toolbar,
   update,
   type CheckboxProps,
   type PanelContext,
@@ -42,6 +43,7 @@ import type {
   FeatureBranchRef,
   FeatureContextPreview,
   FeatureGroup,
+  MergeTarget,
   FeatureStatus,
   ProjectSnapshot,
   WorkspaceSnapshot
@@ -67,6 +69,9 @@ const busyAtom = atom<boolean>('hub.busy', false)
 const searchAtom = atom<string>('hub.search', '')
 const tabAtom = atom<'active' | 'archived'>('hub.tab', 'active', { persist: 'plugin' })
 const feedbackAtom = atom<FeedbackState>(null)
+const mergeTargetLabels = { release: '预发', master: '生产' }
+const mergeTargetAtom = atom<Record<string, MergeTarget>>('hub.mergeTarget', {})
+const mergingAtom = atom<{ featureId: string; target: MergeTarget } | null>(null)
 const removalAtom = atom<{ token: string; targets: string[]; deleteBranches?: boolean } | null>('hub.removal', null)
 const confirmDeleteAtom = atom<string | null>('hub.confirmDelete', null)
 
@@ -838,6 +843,35 @@ async function startCrossRepoIntegration(feature: FeatureGroup) {
   })
 }
 
+async function handleMergeDelivery(feature: FeatureGroup): Promise<void> {
+  if (read(busyAtom) || read(syncingAtom) || read(openingIntegrationAtom) || read(mergingAtom)) return
+  const target = read(mergeTargetAtom)[feature.id] ?? 'release'
+  const tasks = read(snapshotAtom)?.dispatch?.items.filter(item => item.featureId === feature.id) ?? []
+  set(feedbackAtom, null)
+  set(mergingAtom, { featureId: feature.id, target })
+  try {
+    const result = await runAction(() => plugin.request('delivery.merge', {
+      featureId: feature.id,
+      target,
+      updatedAt: feature.updatedAt,
+      taskIds: tasks.map(task => task.uid)
+    }, { timeoutMs: 120000 }))
+    if (!result) return
+    showSnapshot(result.snapshot)
+    const completed = result.results.filter(row => row.status === 'merged' || row.status === 'already-merged')
+    const archived = result.snapshot.features.find(row => row.id === feature.id)?.release?.automatic
+    const success = completed.length > 0 && completed.length === result.results.length
+    set(feedbackAtom, {
+      tone: success ? 'success' : 'warning',
+      title: success ? '已提交、推送并合入 ' + result.target + (archived ? '，已自动归档' : '') :
+        '合入 ' + result.target + ' 已完成 ' + completed.length + '/' + result.results.length + '，可重试未完成项目',
+      details: result.results.map(row => row.name + ' · ' + row.reason)
+    })
+  } finally {
+    set(mergingAtom, null)
+  }
+}
+
 function renderIntegration(feature: FeatureGroup, tasks: DispatchTask[], busy: boolean, conflict: boolean) {
   const featureId = feature.id
   const receipt = feature.integration
@@ -935,6 +969,10 @@ function renderFeatureCard(
     ? deliveryProgress(feature, tasks, snapshot) : undefined
   const merge = feature.release ? deliveryView(feature, tasks, snapshot).merge :
     progress?.projects.size ? progress.merge : ''
+  const merging = read(mergingAtom)
+  const isMerging = merging?.featureId === feature.id
+  const target = isMerging ? merging.target : read(mergeTargetAtom)[feature.id] ?? 'release'
+  const mergeBusy = busy || read(syncingAtom) || Boolean(read(openingIntegrationAtom)) || Boolean(merging)
   const localOnly = !tasks.length && !feature.integration && !feature.release
 
   return (
@@ -1001,6 +1039,35 @@ function renderFeatureCard(
         {range.label}
       </Text> : null}
       {merge ? <Text size="xs" muted>{merge}</Text> : null}
+      {tasks.length && !feature.release ? (
+        <Row gap="xs" align="center" justify="between" wrap>
+          <Toolbar label={`合入目标，当前为${mergeTargetLabels[target]}`} gap="none">
+            {(['release', 'master'] as const).map(branch => (
+              <Button
+                key={branch}
+                size="xs"
+                variant="ghost"
+                tone={branch === target ? 'accent' : 'neutral'}
+                tooltip={`${mergeTargetLabels[branch]}（${branch}）`}
+                disabled={mergeBusy}
+                onPress={() => set(mergeTargetAtom, { ...read(mergeTargetAtom), [feature.id]: branch })}
+              >
+                {(branch === target ? '◉ ' : '○ ') + mergeTargetLabels[branch]}
+              </Button>
+            ))}
+          </Toolbar>
+          <Button
+            size="xs"
+            variant="solid"
+            tone={target === 'master' ? 'danger' : 'accent'}
+            tooltip={`合入 ${target}（${mergeTargetLabels[target]}）`}
+            disabled={mergeBusy || Boolean(snapshot.dispatchError) || !progress?.projects.size}
+            onPress={() => void handleMergeDelivery(feature)}
+          >
+            {isMerging ? `正在合入${mergeTargetLabels[target]}分支` : '提交、推送并合入'}
+          </Button>
+        </Row>
+      ) : null}
       {feature.notes ? (
         <Text size="xs" muted>
           {feature.notes}

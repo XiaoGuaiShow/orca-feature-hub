@@ -6,9 +6,12 @@ import type { Disposable, HostErrorCode, OrcaWorkerApi } from 'orca/worker'
 import { Buffer } from 'node:buffer'
 import { isDeepStrictEqual } from 'node:util'
 import { changeBinding, mergeBoard, readDispatchBoard, sourceBot } from './bot-items'
-import { integrationProjects } from './dispatch-scope'
-import { acceptanceRecord, appendRecord, branchConfirmed, captureRelease, dailySummary, deliveryOverview, selectedProject, stagingIssue } from './delivery'
-import { deliveryHead, inspectMerges, localRepo, mergeIntoRelease, verifyPin, type MergeCache } from './merge-tracking'
+import { integrationProjects, isCanceled } from './dispatch-scope'
+import { acceptanceRecord, appendRecord, branchConfirmed, captureRelease, dailySummary, deliveryIssue, deliveryOverview, selectedProject, stagingIssue } from './delivery'
+import {
+  deliveryHead, deliveryTarget, dispatchStartedAt, inspectMerges, localRepo, mergeIntoRelease, mergeIntoTarget,
+  verifyPin, type MergeCache
+} from './merge-tracking'
 import {
   inspectIntegration, openIntegrationChat, previewIntegration, readIntegrationResult, sendIntegration,
   type IntegrationDraft
@@ -38,6 +41,7 @@ import type {
   BotInfo,
   CrossAgentTargetOption,
   DashboardSnapshot,
+  DeliveryMergeResult,
   FeatureCrossAgent,
   FeatureGroup,
   FeatureHubStoredState,
@@ -46,6 +50,7 @@ import type {
   GitRepoStatus,
   IntegrationReceipt,
   MergeCheck,
+  MergeTarget,
   OpenSessionInput,
   ProjectSnapshot,
   WorkspaceSnapshot
@@ -685,7 +690,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   const gitCache = new Map<string, { status: GitRepoStatus | null; checkedAt: number }>()
   const mergeCache: MergeCache = new Map()
   const mergeErrors = new Map<string, string>()
-  const mergeKey = (check: MergeCheck) => JSON.stringify([check.featureId, check.projectId, check.sourceCommit, check.targetCommit])
+  const mergeKey = (check: MergeCheck) => JSON.stringify([check.featureId, check.projectId, check.target, check.sourceCommit, check.targetCommit])
+  const manualMerges = new Set<string>()
   let inFlightRefresh: Promise<DashboardSnapshot> | null = null
   let dispatchError = ''
   let syncActive = false
@@ -907,7 +913,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     ])
     for (const check of mergeChecks) {
       const error = mergeErrors.get(mergeKey(check))
-      if (error && check.target?.endsWith('/release') && !check.confirmed) check.mergeError = error
+      if (error && !check.confirmed) check.mergeError = error
     }
 
     const checkedAt = Date.now()
@@ -1372,7 +1378,6 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   async function autoMergeRelease() {
-    mergeErrors.clear()
     const state = await loadState(orca.storage)
     if (!state.dispatch) return
     let projects: ProjectSnapshot[]
@@ -1385,7 +1390,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const checks = await inspectMerges(state.features, projects, state.dispatch.items, mergeCache)
     const jobs: { feature: FeatureGroup; path: string; branch: string; staging: MergeCheck }[] = []
     for (const feature of state.features) {
-      if (feature.status === 'archived' || feature.release) continue
+      if (feature.status === 'archived' || feature.release || manualMerges.has(feature.id)) continue
       const tasks = state.dispatch.items.filter(task => task.featureId === feature.id)
       const { rows } = deliveryOverview(feature, tasks, checks)
       for (const row of rows) {
@@ -1398,6 +1403,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     await runBoundedPool(jobs, 4, async ({ feature, path, branch, staging }) => {
       if (disposed) return
       try {
+        mergeErrors.delete(mergeKey(staging))
         const result = await mergeIntoRelease(path, branch, staging, () => writeState(async current =>
           !disposed && isDeepStrictEqual(current.dispatch, state.dispatch) &&
           isDeepStrictEqual(current.features.find(f => f.id === feature.id), feature)))
@@ -1446,7 +1452,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   // Remote merges need not generate a local workspace event.
   async function pollActiveDispatch() {
-    if (disposed || (syncInFlight && !syncingIncremental)) return
+    if (disposed || manualMerges.size || (syncInFlight && !syncingIncremental)) return
     const state = await loadState(orca.storage)
     const active = new Set(state.features.filter(f => f.status !== 'archived').map(f => f.id))
     if (!disposed && state.dispatch?.items.some(item => active.has(item.featureId))) {
@@ -1461,7 +1467,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!syncActive || disposed) return
     clearTimeout(syncTimer)
     syncTimer = setTimeout(() => {
-      if (syncInFlight) {
+      if (syncInFlight || manualMerges.size) {
         scheduleDispatch()
         return
       }
@@ -1477,6 +1483,111 @@ export default function activate(orca: OrcaWorkerApi): void {
     return snapshot
   }
 
+  async function mergeDelivery(input: { featureId: string; target: MergeTarget; updatedAt: number; taskIds: string[] }): Promise<DeliveryMergeResult> {
+    if (!['release', 'master'].includes(input.target) || !Array.isArray(input.taskIds) ||
+        !input.taskIds.every(uid => typeof uid === 'string')) {
+      throw workerError('invalid_params', '合入目标或需求任务列表无效')
+    }
+    if (manualMerges.has(input.featureId)) throw workerError('invalid_params', '该需求正在提交和合入，请等待结果')
+    manualMerges.add(input.featureId)
+    try {
+      return await executeDelivery(input)
+    } finally {
+      manualMerges.delete(input.featureId)
+    }
+  }
+
+  async function executeDelivery(input: { featureId: string; target: MergeTarget; updatedAt: number; taskIds: string[] }): Promise<DeliveryMergeResult> {
+    await syncBeforeAction()
+    const state = await loadState(orca.storage)
+    const feature = state.features.find(item => item.id === input.featureId)
+    const tasks = state.dispatch?.items.filter(task => task.featureId === input.featureId) ?? []
+    const expected = new Set(input.taskIds)
+    if (!feature || !tasks.length || input.taskIds.length !== expected.size ||
+        tasks.length !== expected.size || tasks.some(task => !expected.has(task.uid))) {
+      throw workerError('invalid_params', '需求或关联任务已变化，请刷新看板')
+    }
+    if (feature.release?.automatic && input.target === 'master') {
+      return { target: input.target, snapshot: await publishSnapshot(), results: feature.release.projects.map(row => ({
+        projectId: row.id, name: row.name, status: 'already-merged', reason: 'master 已包含需求提交，已自动归档'
+      })) }
+    }
+    if (feature.status === 'archived' || feature.release || feature.updatedAt !== input.updatedAt) {
+      throw workerError('invalid_params', '需求已变化，请刷新看板')
+    }
+
+    const snapshot = await publishSnapshot({ refreshGit: true })
+    const currentFeature = snapshot.features.find(item => item.id === input.featureId)
+    const currentTasks = snapshot.dispatch?.items.filter(task => task.featureId === input.featureId) ?? []
+    if (!currentFeature || currentFeature.status === 'archived' || currentFeature.updatedAt !== input.updatedAt ||
+        currentTasks.length !== expected.size || currentTasks.some(task => !expected.has(task.uid))) {
+      throw workerError('invalid_params', '需求或关联任务已变化，请刷新看板')
+    }
+    const rows = deliveryOverview(currentFeature, currentTasks, snapshot.mergeChecks).rows
+    if (!rows.length) throw workerError('invalid_params', '没有可合入的项目')
+    const located = new Set(rows.flatMap(row => row.group.map(task => task.uid)))
+    if (currentTasks.some(task => !isCanceled(task) && !located.has(task.uid))) {
+      throw workerError('invalid_params', '存在尚未定位到项目的任务，请刷新并核对分发范围')
+    }
+    const jobs: { name: string; path: string; branch: string; check: MergeCheck; pinned: boolean; startedAt: number }[] = []
+    for (const row of rows) {
+      const issue = deliveryIssue(row)
+      if (issue) throw workerError('invalid_params', row.name + '：' + issue)
+      if (!row.location?.baseRef) throw workerError('invalid_params', row.name + '：工作树或分支基线待核实')
+      const { path, branch, baseRef, workspaceId } = row.location
+      const workspace = snapshot.workspaces[workspaceId]
+      if (!workspace || !isLocalHost(workspace.hostId) || workspace.agent.state === 'working') {
+        throw workerError('invalid_params', row.name + '：工作树不在本机或执行者仍在工作')
+      }
+      const check = await deliveryTarget(path, branch, baseRef, input.target)
+      if (row.pin && row.pin.commit !== check.sourceCommit) {
+        throw workerError('invalid_params', row.name + '：固定交付提交与需求分支不一致')
+      }
+      jobs.push({ name: row.name, path, branch, pinned: Boolean(row.pin), startedAt: dispatchStartedAt(row.group),
+        check: { ...check, featureId: input.featureId, projectId: row.id, pinnedAt: row.pin?.at ?? 0 } })
+    }
+
+    const results: DeliveryMergeResult['results'] = []
+    await runBoundedPool(jobs, 4, async ({ name, path, branch, check, pinned, startedAt }) => {
+      mergeErrors.delete(mergeKey(check))
+      try {
+        const result = await mergeIntoTarget(path, branch, check, input.target, () => writeState(async current =>
+          !disposed && !dispatchError && current.dispatch?.botId === state.dispatch?.botId &&
+          isDeepStrictEqual(current.dispatch?.items.filter(task => task.featureId === input.featureId), tasks) &&
+          isDeepStrictEqual(current.features.find(item => item.id === input.featureId), feature)),
+          { message: 'feat: ' + feature.name, pinned, startedAt })
+        results.push({ projectId: check.projectId, name, status: result.status, reason: result.reason })
+        if (result.status === 'failed' || result.status === 'skipped') {
+          mergeErrors.set(mergeKey({ ...check, sourceCommit: result.sourceCommit }), result.reason)
+        }
+        if (result.status === 'failed') {
+          orca.log(input.target + ' 合入失败 · ' + input.featureId + ' · ' + check.projectId + ' · ' + result.reason)
+        }
+      } catch (error) {
+        results.push({ projectId: check.projectId, name, status: 'failed', reason: '提交、推送或合入 ' + input.target + ' 失败' })
+        mergeErrors.set(mergeKey(check), '合入 ' + input.target + ' 失败')
+        orca.log(input.target + ' 合入失败 · ' + input.featureId + ' · ' + check.projectId + ' · ' + normalizeErrorMessage(error))
+      }
+    })
+    mergeCache.clear()
+    gitCache.clear()
+    const refreshed = await publishSnapshot({ refreshGit: true, archiveMerged: input.target === 'master' })
+    const archived = refreshed.features.find(item => item.id === input.featureId)?.release
+    const verified = deliveryOverview(currentFeature, currentTasks, refreshed.mergeChecks).rows
+    for (const result of results) {
+      const row = archived?.projects.find(row => row.id === result.projectId) ?? verified.find(row => row.id === result.projectId)
+      const check = input.target === 'release' ? row?.staging : row?.check
+      if ((result.status === 'merged' || result.status === 'already-merged') && branchConfirmed(check, input.target)) {
+        result.status = 'merged'
+        result.reason = '远端 ' + input.target + ' 已包含需求提交'
+      } else if (result.status === 'merged' || result.status === 'already-merged') {
+        result.status = 'failed'
+        result.reason = '合入已执行，远端 ' + input.target + ' 待核实，请刷新后重试'
+      }
+    }
+    return { target: input.target, snapshot: refreshed, results }
+  }
+
   function saveReceipt(state: FeatureHubStoredState, featureId: string, receipt: IntegrationReceipt) {
     const features = state.features.map(feature => feature.id === featureId
       ? { ...feature, integration: { ...receipt } } : feature)
@@ -1489,6 +1600,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   disposables.push(
+    orca.panels.handle('delivery.merge', mergeDelivery),
     orca.panels.handle('delivery.head', async input => {
       const { location } = selectedProject(await loadState(orca.storage), input)
       return deliveryHead(localRepo(await fetchProjects(), input.projectId), location.branch)

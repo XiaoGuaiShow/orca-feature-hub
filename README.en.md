@@ -37,7 +37,8 @@ orca plugin install https://github.com/<owner>/orca-feature-hub.git
 1. Add the projects to Orca and ask the **需求分发** Bot to dispatch a task for each project in the agreed scope. Use the full feature name for both the worktree display name and Git branch, e.g. `feature/统一结账`. See the [Bot template](bot-template.md).
 2. Open **需求分发看板** in the sidebar. Check the number of dispatched projects on the card. Select **查看详情** to see the requirement ID, scope and worktree path.
 3. Choose **打开会话** on a repository to resume development. **跨仓联调** opens a new dedicated chat and sends a cross-repository integration request immediately. Use **查看联调清单** or **切回联调会话** to revisit the latest result.
-4. Check staging and production progress. Once development and local checks pass and the worktree and commits are verified, the plugin can merge into and push the staging branch `release`. It checks production `master` in read-only mode and archives the feature when every relevant remote `master` contains the feature commits.
+4. Select **合入目标** on the feature card. The default is `release · 预发` for staging. Choose `master · 生产` for production. Press **提交、推送并合入** to check tasks and worktrees, commit changes in each repository, push the feature branches, then merge into and push the selected target. Commit messages use `feat: <feature name>` and Git commit hooks run. Results appear per repository and failed operations can be retried.
+5. Check staging and production progress. Once development and local checks pass and the worktree and commits are verified, background jobs can merge into and push `release`. A production merge requires selecting `master` and pressing the merge button. The feature is archived when every relevant remote `master` contains its commits.
 
 ![Three dispatched tasks, repository status and integration action for Unified checkout](assets/feature-overview.png)
 
@@ -61,7 +62,7 @@ The example uses the actual panel rendered offline with fictional data. See [sho
 | `agent:launch` | Start the selected agent in the selected workspace using Chat or CLI |
 | `storage:own` | Persist features, associations, session bindings and focus state |
 
-The `trusted-worker` runs Node code with your operating-system account's access. It calls the local Orca CLI to read dispatch records, locate worktrees and open chats. It uses Git to check linked worktrees, commits and progress on remote branches. When staging checks pass, the worker merges into and pushes `release`. Access to production `master` is read-only.
+The `trusted-worker` runs Node code with your operating-system account's access. It calls the local Orca CLI to read dispatch records, locate worktrees and open chats. It uses Git to check linked worktrees, commits and progress on remote branches. When staging checks pass, background jobs merge into and push `release`. Pressing **提交、推送并合入** commits tracked changes and untracked files allowed by Git, pushes the feature branches, then uses temporary worktrees to merge into and push the selected `release` or `master`. Untracked `.openclaw/tasks/task_<12 lowercase hexadecimal digits>/gate-result.md` reports stay in the feature worktrees. Merge conflicts and push failures appear per repository. Retries check existing commits and remote state.
 
 **跨仓联调** writes a temporary Markdown file and sends an integration request to a new dedicated **需求分发** Bot chat. The Bot and its model service may receive project paths, branches, task scope, acceptance criteria, recent task results, Git diff statistics and uncommitted filenames.
 
@@ -97,7 +98,7 @@ Orca loads TypeScript and TSX directly. Run this command from the plugin directo
 orca plugin validate . --json
 ```
 
-This internal edition retains the upstream `v0.2.6` tests and showcase scenarios. They depend on removed APIs, so `orca plugin test .`, `orca plugin check .` and repository-wide type checking fail. To verify the running plugin, open the board in the Orca sidebar and check the feature cards, repository status and session buttons.
+Run `orca plugin check .` to check panel rendering offline. Some upstream `v0.2.6` tests still depend on removed APIs, so `orca plugin test .` and repository-wide type checking fail. To verify the running plugin, open the board in the Orca sidebar and check the feature cards, repository status and session buttons.
 
 - **0.2.6** adds optional cleanup of linked worktrees and merged local branches when deleting a feature, with results for each branch.
 - **0.2.5:** Simplify cross-repository handoffs to dedicated Orca Bot chats (defaulting to `PM`, compact `FH:` chat title prefix, exact `bot chats open --focus` refocus, keeping per-repo Chat/CLI), support concurrency limits, progress and deduplication for batch worktree creation, add event debouncing and serialized storage writes, keeping all 6 capabilities unchanged.

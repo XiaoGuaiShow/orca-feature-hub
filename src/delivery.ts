@@ -88,13 +88,19 @@ function developmentIssue(task: DispatchTask) {
   return '缺少开发自测通过依据'
 }
 
-export function stagingIssue(row: ReturnType<typeof deliveryOverview>['rows'][number]) {
+export function deliveryIssue(row: ReturnType<typeof deliveryOverview>['rows'][number]) {
   if (row.problem) return row.problem
   if (row.result === 'failed' || row.result === 'blocked') return '开发或验证未通过'
   const issues = row.group.map(developmentIssue)
   const issue = issues.find(value => value && value !== developing)
   if (issue) return issue
   if (issues.includes(developing)) return developing
+  return ''
+}
+
+export function stagingIssue(row: ReturnType<typeof deliveryOverview>['rows'][number]) {
+  const issue = deliveryIssue(row)
+  if (issue) return issue
   const staging = row.staging
   if (!row.location?.path || !staging?.remote || !staging.targetCommit || !staging.sourceCommit) {
     return staging?.reason || '待核实分支和需求提交'

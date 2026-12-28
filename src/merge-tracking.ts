@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { defaultExecGit, isLocalHost, runBoundedPool, untrackedGateReport } from './git'
 import { deliveryOverview } from './delivery'
 import { validReviewUrl } from './store'
-import type { DeliveryPin, DeliveryRecord, DispatchTask, FeatureGroup, MergeCheck, ProjectSnapshot } from './protocol'
+import type { DeliveryPin, DeliveryRecord, DispatchTask, FeatureGroup, MergeCheck, MergeTarget, ProjectSnapshot } from './protocol'
 
 const fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
@@ -32,56 +32,126 @@ async function cleanDelivery(path: string, branch: string, source: string) {
     lines.every(line => line.startsWith('# ') || untrackedGateReport(line))
 }
 
+async function commitDelivery(path: string, branch: string, source: string, message: string,
+                              isCurrent: () => Promise<boolean>) {
+  const head = (await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim()
+  if (head !== branch || (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
+    throw new Error('需求分支或分发任务已变化')
+  }
+  const entries = (await git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all')).stdout.split('\0')
+  const exclusions: string[] = []
+  let dirty = false
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]
+    if (!entry) continue
+    if (untrackedGateReport(entry)) {
+      exclusions.push(':(exclude,literal)' + entry.slice(3))
+      continue
+    }
+    const status = entry.slice(0, 2)
+    if (status.includes('U') || status === 'AA' || status === 'DD') throw new Error('需求工作树存在未解决冲突')
+    dirty = true
+    if (/[RC]/.test(status)) index++
+  }
+  if (!dirty) return source
+  await defaultExecGit(['add', '--all', '--', '.', ...exclusions], path, 30000)
+  if ((await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim() !== branch ||
+      (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
+    throw new Error('提交前需求分支或分发任务已变化')
+  }
+  await defaultExecGit(['commit', '-m', message], path, 120000)
+  const committed = (await deliveryHead(path, branch)).commit
+  if (!await cleanDelivery(path, branch, committed) || !await isCurrent()) {
+    throw new Error('提交后需求工作树或分发任务已变化')
+  }
+  return committed
+}
+
 /**
- * Merge one clean feature branch into the remote release branch.
- * The target is deliberately fixed here so callers cannot accidentally push master.
+ * Merge one clean feature branch into a selected remote environment branch.
+ * The caller must explicitly provide the target so background jobs can remain release-only.
  */
-export async function mergeIntoRelease(path: string, branch: string, staging: MergeCheck,
-                                       isCurrent: () => Promise<boolean>): Promise<ReleaseMergeResult> {
-  const { sourceCommit: source = '', targetCommit: target } = staging
-  const remote = staging.target?.match(/^refs\/remotes\/([a-zA-Z0-9_][\w.-]*)\/release$/)?.[1]
-  if (!validBranchName(branch) || !staging.remote || !remote || !fullSha.test(target) || !fullSha.test(source)) {
-    return { status: 'skipped', sourceCommit: source, reason: '无法核实需求提交或远端 release 分支' }
+export async function mergeIntoTarget(path: string, branch: string, check: MergeCheck, targetBranch: MergeTarget,
+                                      isCurrent: () => Promise<boolean>,
+                                      delivery?: { message: string; pinned: boolean; startedAt: number }): Promise<ReleaseMergeResult> {
+  let source = check.sourceCommit ?? ''
+  const target = check.targetCommit
+  const remote = check.target?.match(new RegExp('^refs/remotes/([a-zA-Z0-9_][\\w.-]*)/' + targetBranch + '$'))?.[1]
+  if (!['release', 'master'].includes(targetBranch) || !validBranchName(branch) ||
+      !check.remote || !remote || !fullSha.test(target) || !fullSha.test(source)) {
+    return { status: 'skipped', sourceCommit: source, reason: '无法核实需求提交或远端 ' + targetBranch + ' 分支' }
   }
   const run = (args: string[], cwd: string) => defaultExecGit(['--no-replace-objects', ...args], cwd, 30000,
     { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' })
   let parent = ''
   let worktree = ''
   try {
-    if (!await cleanDelivery(path, branch, source)) {
-      return { status: 'skipped', sourceCommit: source, reason: '需求分支已变化或有未提交改动' }
-    }
     await run(['remote', 'get-url', remote], path)
     await run(['fetch', '--no-write-fetch-head', '--no-tags', '--no-prune', '--no-recurse-submodules',
-      '--refmap=', remote, 'refs/heads/release'], path)
+      '--refmap=', remote, 'refs/heads/' + targetBranch], path)
+    if (delivery && !delivery.pinned) {
+      if (!delivery.startedAt) {
+        return { status: 'skipped', sourceCommit: source, reason: '缺少分发时间，无法核实需求提交' }
+      }
+      try {
+        source = await commitDelivery(path, branch, source, delivery.message, isCurrent)
+      } catch {
+        return { status: 'failed', sourceCommit: source, reason: '提交失败，请检查未解决冲突、Git 配置和提交检查结果' }
+      }
+      if (!await hasTaskCommit(path, branch, source, delivery.startedAt)) {
+        return { status: 'skipped', sourceCommit: source, reason: '无法确认分支最新提交来自本次分发' }
+      }
+    }
+    if (!await cleanDelivery(path, branch, source) || !await isCurrent()) {
+      return { status: 'skipped', sourceCommit: source, reason: '需求分支或任务已变化，或工作树有未提交改动' }
+    }
+    if (delivery) {
+      try {
+        await run(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', remote,
+          source + ':refs/heads/' + branch], path)
+      } catch {
+        return { status: 'failed', sourceCommit: source, reason: '推送需求分支失败，请检查远端权限或分支分歧后重试' }
+      }
+    }
     if (await contains(path, source, target)) {
-      return { status: 'already-merged', sourceCommit: source, targetCommit: target, reason: 'release 已包含需求提交' }
+      return { status: 'already-merged', sourceCommit: source, targetCommit: target,
+        reason: targetBranch + ' 已包含需求提交' }
     }
 
-    parent = await mkdtemp(join(tmpdir(), 'orca-release-'))
+    parent = await mkdtemp(join(tmpdir(), 'orca-' + targetBranch + '-'))
     worktree = join(parent, 'merge')
     await run(['worktree', 'add', '--detach', worktree, target], path)
     try {
       await run(['merge', '--no-ff', '--no-edit', source], worktree)
     } catch {
-      return { status: 'failed', sourceCommit: source, targetCommit: target, reason: 'release 合并失败，请检查冲突和 Git 配置' }
+      return { status: 'failed', sourceCommit: source, targetCommit: target,
+        reason: targetBranch + ' 合并失败，请检查冲突和 Git 配置' }
     }
     const merged = (await git(worktree, 'rev-parse', 'HEAD')).stdout.trim()
     if (!await cleanDelivery(path, branch, source) || !await isCurrent()) {
       return { status: 'skipped', sourceCommit: source, reason: '分发任务或需求工作树已变化' }
     }
     try {
-      await run(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', remote, 'HEAD:refs/heads/release'], worktree)
+      await run(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', remote,
+        'HEAD:refs/heads/' + targetBranch], worktree)
     } catch {
-      return { status: 'failed', sourceCommit: source, targetCommit: target, reason: '推送 release 失败，将在下次同步时重新核对' }
+      return { status: 'failed', sourceCommit: source, targetCommit: target,
+        reason: '推送 ' + targetBranch + ' 失败，将在下次同步时重新核对' }
     }
-    return { status: 'merged', sourceCommit: source, targetCommit: merged, reason: '已自动合入 release' }
+    return { status: 'merged', sourceCommit: source, targetCommit: merged,
+      reason: '已合入 ' + targetBranch }
   } catch {
-    return { status: 'failed', sourceCommit: source, targetCommit: target, reason: '无法核实工作树或读取远端 release' }
+    return { status: 'failed', sourceCommit: source, targetCommit: target,
+      reason: '无法核实工作树或读取远端 ' + targetBranch }
   } finally {
     if (worktree) await run(['worktree', 'remove', '--force', worktree], path).catch(() => undefined)
     if (parent) await rm(parent, { recursive: true, force: true }).catch(() => undefined)
   }
+}
+
+export function mergeIntoRelease(path: string, branch: string, staging: MergeCheck,
+                                 isCurrent: () => Promise<boolean>): Promise<ReleaseMergeResult> {
+  return mergeIntoTarget(path, branch, staging, 'release', isCurrent)
 }
 
 export function localRepo(projects: ProjectSnapshot[], projectId: string) {
@@ -110,6 +180,15 @@ async function resolveBranch(path: string, name: string) {
 export async function deliveryHead(path: string, branch: string) {
   const { commit } = await resolveBranch(path, 'refs/heads/' + branch)
   return { branch, commit }
+}
+
+export async function deliveryTarget(path: string, branch: string, baseRef: string, target: MergeTarget): Promise<MergeCheck> {
+  const remote = baseRemote(baseRef)
+  if (!remote) throw new Error('无法从需求工作树基线确定远端')
+  const { commit } = await deliveryHead(path, branch)
+  const check = (await inspectRemote(path, remote, commit)).find(check => check.target?.endsWith('/' + target))
+  if (!check || !fullSha.test(check.targetCommit) || check.mergeError) throw new Error('无法核实远端 ' + target + ' 分支')
+  return { ...check, featureId: '', projectId: '', pinnedAt: 0, sourceCommit: commit }
 }
 
 async function contains(path: string, commit: string, target: string) {
@@ -286,6 +365,17 @@ async function hasTaskCommit(path: string, branch: string, head: string, started
   return Number(timestamp.stdout.trim()) >= since
 }
 
+export function dispatchStartedAt(tasks: DispatchTask[]) {
+  let latest = 0
+  for (const task of tasks) {
+    const attempt = task.attempts[0]
+    const time = attempt?.dispatchedAt || attempt?.startedAt
+    if (!time) return 0
+    latest = Math.max(latest, time)
+  }
+  return latest
+}
+
 export async function inspectMerges(features: FeatureGroup[], projects: ProjectSnapshot[], tasks: DispatchTask[] = [],
                                     cache: MergeCache = new Map()) {
   for (const [key, entry] of cache) {
@@ -299,12 +389,11 @@ export async function inspectMerges(features: FeatureGroup[], projects: ProjectS
     for (const row of rows) {
       if (row.pin || row.problem || !row.location || feature.status === 'archived') continue
       const { branch, baseRef } = row.location
-      if (!branch.startsWith('feature/') || !baseRef || row.group.some(task =>
+      const startedAt = dispatchStartedAt(row.group)
+      if (!branch.startsWith('feature/') || !baseRef || !startedAt || row.group.some(task =>
         task.location?.baseRef !== baseRef || task.location.projectId !== row.id ||
-        task.location.dispatchRef !== task.attempts[0].ref ||
-        !(task.attempts[0].dispatchedAt || task.attempts[0].startedAt))) continue
-      jobs.push({ featureId: feature.id, projectId: row.id, branch, target: baseRef,
-        startedAt: Math.max(...row.group.map(task => task.attempts[0].dispatchedAt || task.attempts[0].startedAt)) })
+        task.location.dispatchRef !== task.attempts[0].ref)) continue
+      jobs.push({ featureId: feature.id, projectId: row.id, branch, target: baseRef, startedAt })
     }
     const seen = new Set<string>()
     for (const record of feature.delivery ?? []) {

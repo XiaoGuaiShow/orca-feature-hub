@@ -1,6 +1,5 @@
 // Presentation-only fixtures. No filesystem, CLI, host writes or real sessions.
 import type { DashboardSnapshot, WorkspaceSnapshot } from './protocol'
-import { discoverAutoGroups } from './store'
 
 const timestamp = 1797465600000
 const names = ['checkout-web', 'order-service', 'payment-api']
@@ -40,8 +39,6 @@ export const showcaseSnapshot: DashboardSnapshot = {
     updatedAt: timestamp
   }],
   workspaces: Object.fromEntries(workspaces.map((workspace) => [workspace.id, workspace])),
-  unassignedWorkspaces: [],
-  localBranches: [],
   projects: names.map((name, index) => ({
     id: `demo-project-${index}`,
     name,
@@ -50,13 +47,12 @@ export const showcaseSnapshot: DashboardSnapshot = {
     path: `/nonexistent/feature-hub-demo/${name}`,
     hidden: false
   })),
-  autoGroups: [],
   focus: null,
   focusedWorkspaceId: workspaces[0].id,
   updatedAt: timestamp
 }
 
-// Before the other two repositories are attached: derive real grouping candidates.
+// Show the feature before the other two repositories are attached.
 const groupingFeatures = showcaseSnapshot.features.map((feature) => ({
   ...feature,
   workspaceIds: [workspaces[0].id]
@@ -64,7 +60,5 @@ const groupingFeatures = showcaseSnapshot.features.map((feature) => ({
 
 export const showcaseGroupingSnapshot: DashboardSnapshot = {
   ...showcaseSnapshot,
-  features: groupingFeatures,
-  unassignedWorkspaces: workspaces.slice(1),
-  autoGroups: discoverAutoGroups(workspaces, groupingFeatures)
+  features: groupingFeatures
 }

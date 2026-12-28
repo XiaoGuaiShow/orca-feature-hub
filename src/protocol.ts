@@ -193,6 +193,19 @@ export type DeliverySelection = {
   lastRecordAt: number
 }
 
+export type MergeTarget = 'release' | 'master'
+
+export type DeliveryMergeResult = {
+  target: MergeTarget
+  snapshot: DashboardSnapshot
+  results: {
+    projectId: string
+    name: string
+    status: 'merged' | 'already-merged' | 'skipped' | 'failed'
+    reason: string
+  }[]
+}
+
 export type MergeCheck = {
   featureId: string
   projectId: string
@@ -478,6 +491,10 @@ declare module 'orca' {
     'feature.release': {
       input: { id: string; updatedAt: number; taskIds: string[] }
       output: DashboardSnapshot
+    }
+    'delivery.merge': {
+      input: { featureId: string; target: MergeTarget; updatedAt: number; taskIds: string[] }
+      output: DeliveryMergeResult
     }
     'feature.update': {
       input: {
