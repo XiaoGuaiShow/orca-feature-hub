@@ -1,8 +1,10 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { constants, existsSync } from 'node:fs'
+import { copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { defaultExecGit, isLocalHost, runBoundedPool, untrackedGateReport } from './git'
-import { deliveryOverview } from './delivery'
+import { resolveMergeConflicts } from './merge-conflicts'
+import { deliveryOverview, recoveredSelfTest } from './delivery'
 import { validReviewUrl } from './store'
 import type { DeliveryPin, DeliveryRecord, DispatchTask, FeatureGroup, MergeCheck, MergeTarget, ProjectSnapshot } from './protocol'
 
@@ -16,6 +18,7 @@ export type ReleaseMergeResult = {
   status: 'merged' | 'already-merged' | 'skipped' | 'failed'
   sourceCommit: string
   targetCommit?: string
+  resolvedFiles?: string[]
   reason: string
 }
 
@@ -32,20 +35,15 @@ async function cleanDelivery(path: string, branch: string, source: string) {
     lines.every(line => line.startsWith('# ') || untrackedGateReport(line))
 }
 
-async function commitDelivery(path: string, branch: string, source: string, message: string,
-                              isCurrent: () => Promise<boolean>) {
-  const head = (await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim()
-  if (head !== branch || (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
-    throw new Error('需求分支或分发任务已变化')
-  }
-  const entries = (await git(path, 'status', '--porcelain=v1', '-z', '--untracked-files=all')).stdout.split('\0')
-  const exclusions: string[] = []
+async function deliveryChanges(path: string) {
+  const entries = (await git(path, '--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all')).stdout.split('\0')
+  const reports: string[] = []
   let dirty = false
   for (let index = 0; index < entries.length; index++) {
     const entry = entries[index]
     if (!entry) continue
     if (untrackedGateReport(entry)) {
-      exclusions.push(':(exclude,literal)' + entry.slice(3))
+      reports.push(entry.slice(3))
       continue
     }
     const status = entry.slice(0, 2)
@@ -53,7 +51,18 @@ async function commitDelivery(path: string, branch: string, source: string, mess
     dirty = true
     if (/[RC]/.test(status)) index++
   }
+  return { dirty, reports }
+}
+
+async function commitDelivery(path: string, branch: string, source: string, message: string,
+                              isCurrent: () => Promise<boolean>) {
+  const head = (await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim()
+  if (head !== branch || (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
+    throw new Error('需求分支或分发任务已变化')
+  }
+  const { dirty, reports } = await deliveryChanges(path)
   if (!dirty) return source
+  const exclusions = reports.map(file => ':(exclude,literal)' + file)
   await defaultExecGit(['add', '--all', '--', '.', ...exclusions], path, 30000)
   if ((await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim() !== branch ||
       (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
@@ -67,6 +76,77 @@ async function commitDelivery(path: string, branch: string, source: string, mess
   return committed
 }
 
+// A fresh worktree lacks Husky's generated bootstrap and the installed packages.
+async function prepareHusky(path: string, worktree: string, hooks: string, bootstrap: string) {
+  if (!(await lstat(hooks)).isDirectory()) throw new Error('合并工作树的 Git 钩子目录无效')
+  const support = join(hooks, '_')
+  if (!existsSync(support)) await mkdir(support)
+  if (!(await lstat(support)).isDirectory()) throw new Error('合并工作树的 Husky 目录无效')
+  const init = join(support, 'husky.sh')
+  if (!existsSync(init)) await copyFile(bootstrap, init, constants.COPYFILE_EXCL)
+  const modules = join(path, 'node_modules')
+  const link = join(dirname(worktree), 'node_modules')
+  if (!existsSync(modules)) return
+  await symlink(resolve(modules), link, process.platform === 'win32' ? 'junction' : 'dir')
+  return link
+}
+
+class MergeCheckError extends Error {}
+
+async function mergeInWorktree(path: string, worktree: string, target: string, source: string,
+                               run: (args: string[], cwd: string, timeoutMs?: number) => Promise<unknown>) {
+  const hooks = resolve(worktree, (await git(worktree, 'rev-parse', '--git-path', 'hooks')).stdout.trim())
+  const bootstrap = join(path, '.husky', '_', 'husky.sh')
+  const husky = hooks === join(worktree, '.husky') && existsSync(bootstrap)
+  let resolved: string[] = []
+  try {
+    // Request the common ancestor in each conflict. Keep the shared rerere
+    // cache out of this disposable worktree.
+    await run(['-c', 'merge.conflictStyle=diff3', '-c', 'rerere.enabled=false',
+      'merge', '--no-ff', husky ? '--no-commit' : '--no-edit', source], worktree)
+    if (!husky) return resolved
+  } catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 1) throw error
+    resolved = await resolveMergeConflicts(worktree, source)
+    if (!resolved.length || (await git(worktree, 'ls-files', '--unmerged', '-z')).stdout) throw error
+    try {
+      await run(['diff', '--cached', '--check'], worktree)
+    } catch {
+      throw new MergeCheckError('自动修复后 Git 差异检查未通过，请检查冲突标记和行尾空白')
+    }
+  }
+
+  const tree = (await git(worktree, 'write-tree')).stdout.trim()
+  const link = husky ? await prepareHusky(path, worktree, hooks, bootstrap) : undefined
+  try {
+    // A separate commit creates the COMMIT_EDITMSG that commitlint --edit reads.
+    try {
+      if (existsSync(join(hooks, 'pre-merge-commit'))) {
+        await run(['hook', 'run', 'pre-merge-commit'], worktree, 120000)
+      }
+      await run(['commit', '--no-edit', '--cleanup=strip'], worktree, 120000)
+    } catch {
+      throw new MergeCheckError('合并提交失败，请检查 Git 提交钩子和签名配置')
+    }
+    const actual = (await git(worktree, 'show', '-s', '--format=%T %P', 'HEAD')).stdout.trim()
+    if (actual !== [tree, target, source].join(' ')) {
+      throw new MergeCheckError('提交检查改变了合并内容或父提交，请核对后重试')
+    }
+    return resolved
+  } finally {
+    if (link) await unlink(link)
+  }
+}
+
+async function mergeFailure(worktree: string, target: MergeTarget) {
+  // Inspect the index before removing the worktree. Raw Git errors can contain remote credentials.
+  const diff = await git(worktree, 'diff', '--name-only', '--diff-filter=U', '-z').catch(() => null)
+  const files = diff?.stdout.split('\0').filter(Boolean) ?? []
+  if (!files.length) return target + ' 合并失败，请检查 Git 配置和提交钩子'
+  const names = files.slice(0, 5).join('、')
+  return target + ' 有 ' + files.length + ' 个文件冲突无法自动解决，请核对双方改动后重试：' + names + (files.length > 5 ? ' 等' : '')
+}
+
 /**
  * Merge one clean feature branch into a selected remote environment branch.
  * The caller must explicitly provide the target so background jobs can remain release-only.
@@ -75,20 +155,28 @@ export async function mergeIntoTarget(path: string, branch: string, check: Merge
                                       isCurrent: () => Promise<boolean>,
                                       delivery?: { message: string; pinned: boolean; startedAt: number }): Promise<ReleaseMergeResult> {
   let source = check.sourceCommit ?? ''
-  const target = check.targetCommit
+  let target = check.targetCommit
   const remote = check.target?.match(new RegExp('^refs/remotes/([a-zA-Z0-9_][\\w.-]*)/' + targetBranch + '$'))?.[1]
   if (!['release', 'master'].includes(targetBranch) || !validBranchName(branch) ||
       !check.remote || !remote || !fullSha.test(target) || !fullSha.test(source)) {
     return { status: 'skipped', sourceCommit: source, reason: '无法核实需求提交或远端 ' + targetBranch + ' 分支' }
   }
-  const run = (args: string[], cwd: string) => defaultExecGit(['--no-replace-objects', ...args], cwd, 30000,
+  const run = (args: string[], cwd: string, timeoutMs = 30000) => defaultExecGit(['--no-replace-objects', ...args], cwd, timeoutMs,
     { ...process.env, GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' })
+  const ref = 'refs/heads/' + targetBranch
+  const fetchTarget = () => run(['fetch', '--no-write-fetch-head', '--no-tags', '--no-prune',
+    '--no-recurse-submodules', '--refmap=', remote, ref], path)
+  const readTip = async () => {
+    const { stdout } = await run(['ls-remote', '--heads', '--', remote, ref], path)
+    const [tip, name] = stdout.trim().split('\t')
+    if (name !== ref || !fullSha.test(tip)) throw new Error('无法核实远端目标分支')
+    return tip
+  }
   let parent = ''
   let worktree = ''
   try {
     await run(['remote', 'get-url', remote], path)
-    await run(['fetch', '--no-write-fetch-head', '--no-tags', '--no-prune', '--no-recurse-submodules',
-      '--refmap=', remote, 'refs/heads/' + targetBranch], path)
+    await fetchTarget()
     if (delivery && !delivery.pinned) {
       if (!delivery.startedAt) {
         return { status: 'skipped', sourceCommit: source, reason: '缺少分发时间，无法核实需求提交' }
@@ -113,33 +201,56 @@ export async function mergeIntoTarget(path: string, branch: string, check: Merge
         return { status: 'failed', sourceCommit: source, reason: '推送需求分支失败，请检查远端权限或分支分歧后重试' }
       }
     }
-    if (await contains(path, source, target)) {
-      return { status: 'already-merged', sourceCommit: source, targetCommit: target,
-        reason: targetBranch + ' 已包含需求提交' }
+    // A concurrent release may change the conflict itself. Rebuild from the
+    // new tip, reusing the exact source commit and never force pushing.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (await contains(path, source, target)) {
+        return { status: 'already-merged', sourceCommit: source, targetCommit: target,
+          reason: targetBranch + ' 已包含需求提交' }
+      }
+      if (!parent) parent = await mkdtemp(join(tmpdir(), 'orca-' + targetBranch + '-'))
+      worktree = join(parent, 'merge')
+      await run(['worktree', 'add', '--detach', worktree, target], path)
+      let resolvedFiles: string[]
+      try {
+        resolvedFiles = await mergeInWorktree(path, worktree, target, source, run)
+      } catch (error) {
+        const reason = error instanceof MergeCheckError
+          ? targetBranch + ' ' + error.message
+          : await mergeFailure(worktree, targetBranch)
+        return { status: 'failed', sourceCommit: source, targetCommit: target,
+          reason: delivery ? '需求分支已推送，' + reason : reason }
+      }
+      const merged = (await git(worktree, 'rev-parse', 'HEAD')).stdout.trim()
+      let tip = await readTip()
+      if (!await cleanDelivery(path, branch, source) || !await isCurrent()) {
+        return { status: 'skipped', sourceCommit: source, reason: '分发任务或需求工作树已变化' }
+      }
+      if (tip === target) {
+        try {
+          await run(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', remote,
+            merged + ':' + ref], worktree)
+          tip = merged
+        } catch {
+          tip = await readTip()
+          if (tip === target) {
+            return { status: 'failed', sourceCommit: source, targetCommit: target,
+              reason: '推送 ' + targetBranch + ' 失败，将在下次同步时重新核对' }
+          }
+        }
+      }
+      if (tip === merged) {
+        return { status: 'merged', sourceCommit: source, targetCommit: merged, resolvedFiles,
+          reason: '已合入 ' + targetBranch + resolutionSummary(resolvedFiles) }
+      }
+      await run(['worktree', 'remove', '--force', worktree], path)
+      worktree = ''
+      await fetchTarget()
+      if (!await contains(path, target, tip)) break
+      target = tip
     }
-
-    parent = await mkdtemp(join(tmpdir(), 'orca-' + targetBranch + '-'))
-    worktree = join(parent, 'merge')
-    await run(['worktree', 'add', '--detach', worktree, target], path)
-    try {
-      await run(['merge', '--no-ff', '--no-edit', source], worktree)
-    } catch {
-      return { status: 'failed', sourceCommit: source, targetCommit: target,
-        reason: targetBranch + ' 合并失败，请检查冲突和 Git 配置' }
-    }
-    const merged = (await git(worktree, 'rev-parse', 'HEAD')).stdout.trim()
-    if (!await cleanDelivery(path, branch, source) || !await isCurrent()) {
-      return { status: 'skipped', sourceCommit: source, reason: '分发任务或需求工作树已变化' }
-    }
-    try {
-      await run(['push', '--porcelain', '--no-follow-tags', '--recurse-submodules=no', remote,
-        'HEAD:refs/heads/' + targetBranch], worktree)
-    } catch {
-      return { status: 'failed', sourceCommit: source, targetCommit: target,
-        reason: '推送 ' + targetBranch + ' 失败，将在下次同步时重新核对' }
-    }
-    return { status: 'merged', sourceCommit: source, targetCommit: merged,
-      reason: '已合入 ' + targetBranch }
+    return { status: 'failed', sourceCommit: source, targetCommit: target,
+      reason: '远端 ' + targetBranch + ' 已变化，请刷新后重试' }
   } catch {
     return { status: 'failed', sourceCommit: source, targetCommit: target,
       reason: '无法核实工作树或读取远端 ' + targetBranch }
@@ -147,6 +258,11 @@ export async function mergeIntoTarget(path: string, branch: string, check: Merge
     if (worktree) await run(['worktree', 'remove', '--force', worktree], path).catch(() => undefined)
     if (parent) await rm(parent, { recursive: true, force: true }).catch(() => undefined)
   }
+}
+
+export function resolutionSummary(files?: string[]) {
+  if (!files?.length) return ''
+  return '，已自动解决 ' + files.length + ' 个文件的冲突：' + files.slice(0, 5).join('、') + (files.length > 5 ? ' 等' : '')
 }
 
 export function mergeIntoRelease(path: string, branch: string, staging: MergeCheck,
@@ -182,7 +298,50 @@ export async function deliveryHead(path: string, branch: string) {
   return { branch, commit }
 }
 
-export async function deliveryTarget(path: string, branch: string, baseRef: string, target: MergeTarget): Promise<MergeCheck> {
+function reportPassed(text: string, branch: string) {
+  const reportBranch = text.match(/分支[：: \t]+`?([^`\s，。；,;]+)/)?.[1]
+  if (reportBranch !== branch || /未通过|不通过|阻塞|(?:自测|验证|测试|结论|结果)[：: \t]*(?:失败|待核实|待验证|未完成|未执行)/.test(text)) {
+    return false
+  }
+  let passed = /(?:专项|自测|测试)(?:结果)?[：: \t]*通过/.test(text)
+  for (const result of text.matchAll(/(?:专项|自测|测试|覆盖，|共)(?:结果)?[：: \t]*(\d+)\s*\/\s*(\d+)(\s*通过)?/g)) {
+    if (Number(result[1]) === 0 || result[1] !== result[2]) return false
+    if (result[3]) passed = true
+  }
+  return passed
+}
+
+export async function verifyRecoveredSelfTest(path: string, branch: string, source: string, task: DispatchTask) {
+  const reference = recoveredSelfTest(task)
+  if (!reference) return true
+  const { commit, file } = reference
+  const lastChange = await git(path, 'log', '-1', '--format=%H%x09%ct', source, '--', file)
+  const [hash, seconds] = lastChange.stdout.trim().split('\t')
+  const startedAt = dispatchStartedAt([task])
+  if (!hash.startsWith(commit) || !startedAt || Number(seconds) < Math.floor(startedAt / 1000)) return false
+  const { stdout } = await git(path, 'cat-file', 'blob', source + ':' + file)
+  if (!reportPassed(stdout, branch)) return false
+
+  // The original report covers only its own commit. A retry after a successful
+  // commit and a failed merge can still use the report for that commit's parent.
+  const { dirty, reports } = await deliveryChanges(path)
+  if (!dirty && source === hash) return true
+  const base = dirty ? source : (await git(path, 'rev-parse', source + '^')).stdout.trim()
+  if (base !== hash) return false
+  let verified = false
+  for (const name of reports) {
+    const local = join(path, name)
+    const info = await lstat(local)
+    if (!info.isFile() || info.size > 1024 * 1024) continue
+    const text = await readFile(local, 'utf8')
+    if (text.match(/基线[：: \t]+`?([0-9a-f]{40,64})\b/)?.[1] !== base) continue
+    if (verified || !reportPassed(text, branch)) return false
+    verified = true
+  }
+  return verified
+}
+
+export async function deliveryTarget(path: string, branch: string, baseRef: string, target: MergeTarget) {
   const remote = baseRemote(baseRef)
   if (!remote) throw new Error('无法从需求工作树基线确定远端')
   const { commit } = await deliveryHead(path, branch)

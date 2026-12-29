@@ -6,6 +6,10 @@
 
 This Orca sidebar plugin syncs tasks from the **需求分发** Bot. Each feature has one card showing its repositories, development sessions and progress through staging and production. For example, the **统一结账** (Unified checkout) card shows the tasks dispatched to `checkout-web`, `order-service` and `payment-api`.
 
+During a merge, the board compares both versions with their common ancestor in a temporary worktree. It can preserve a new test attribute while applying a layout change to the same button. The card lists automatically resolved files. If both sides assign different values, one side deletes a file the other edits, or a commit check fails, the board stops before pushing that repository's target branch and shows the reason. Retry after resolving the issue.
+
+If a resumed session reports only a self-test commit and file path, a manual staging merge verifies the report's branch, commit and results. For additional edits, the board also checks the current report's baseline and test results.
+
 ## Install and authorize
 
 Requires **Orca >= 1.4.300**, local Git and readable repository paths. Windows and macOS are supported. Enable the plugin system under **Settings → Plugins**, or run `orca plugin system on` yourself.

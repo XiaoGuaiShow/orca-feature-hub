@@ -1,7 +1,7 @@
 import { coverage, isCanceled, parseScope } from './dispatch-scope'
 import type {
   Acceptance, DailySummary, DashboardSnapshot, DeliveryRecord, DeliverySelection, DispatchTask, FeatureGroup,
-  FeatureHubStoredState, MergeCheck, ProjectOutcome, ReleaseSnapshot
+  FeatureHubStoredState, MergeCheck, MergeTarget, ProjectOutcome, ReleaseSnapshot
 } from './protocol'
 
 export const resultLabels = {
@@ -72,7 +72,23 @@ function reportResult(task: DispatchTask): ProjectOutcome['result'] {
 
 const developing = '开发任务尚未结束'
 
-function developmentIssue(task: DispatchTask) {
+// A resumed session may report only where it saved the self-test results.
+// This reference must be checked against the feature branch before a manual release.
+export function recoveredSelfTest(task: DispatchTask) {
+  const latest = task.attempts[0]
+  if (!latest?.latestRef || latest.latestRef === latest.ref || latest.historical) return
+  const text = latest.subject + '\n' + latest.body
+  if (/(?:开发自测|预发联调|验收(?:结论|结果)?)\s*[：:]/.test(text)) return
+  if (/未通过|失败|阻塞|待核实|待验证|未完成|(?:未|没|待)自测|自测(?:未|待|没)/.test(text)) return
+  const commit = latest.body.match(/自测(?:报告|记录)提交(?:为|[：:])?\s*`?([0-9a-f]{7,64})\b/)?.[1]
+  const file = latest.body.match(/\.openclaw\/tasks\/task_[0-9a-f]{12}\/gate-result\.md\b/)?.[0]
+  if (!commit || !file) return
+  const { scope } = parseScope(task.description)
+  if (scope && task.doneMeans && scope.acceptance !== task.doneMeans) return
+  return { commit, file }
+}
+
+function developmentIssue(task: DispatchTask, manualStaging: boolean) {
   const latest = task.attempts[0]
   if (['needs_you', 'needs-you'].includes(task.status)) return '需要处理分发任务'
   if (['failed', 'blocked'].includes(task.status) || ['failed', 'blocked', 'canceled', 'cancelled'].includes(latest?.state)) {
@@ -85,13 +101,14 @@ function developmentIssue(task: DispatchTask) {
   if (task.location?.dispatchRef !== latest.ref) return '分发与工作树不匹配'
   const dev = developmentReport(task)
   if (result === 'passed' || (result === 'partial' && dev.passed && dev.integration === '待验证')) return ''
+  if (manualStaging && !dev.present && recoveredSelfTest(task)) return ''
   return '缺少开发自测通过依据'
 }
 
-export function deliveryIssue(row: ReturnType<typeof deliveryOverview>['rows'][number]) {
+export function deliveryIssue(row: ReturnType<typeof deliveryOverview>['rows'][number], manualTarget?: MergeTarget) {
   if (row.problem) return row.problem
   if (row.result === 'failed' || row.result === 'blocked') return '开发或验证未通过'
-  const issues = row.group.map(developmentIssue)
+  const issues = row.group.map(task => developmentIssue(task, manualTarget === 'release'))
   const issue = issues.find(value => value && value !== developing)
   if (issue) return issue
   if (issues.includes(developing)) return developing
@@ -99,8 +116,10 @@ export function deliveryIssue(row: ReturnType<typeof deliveryOverview>['rows'][n
 }
 
 export function stagingIssue(row: ReturnType<typeof deliveryOverview>['rows'][number]) {
-  const issue = deliveryIssue(row)
-  if (issue) return issue
+  return deliveryIssue(row) || stagingGitIssue(row)
+}
+
+function stagingGitIssue(row: ReturnType<typeof deliveryOverview>['rows'][number]) {
   const staging = row.staging
   if (!row.location?.path || !staging?.remote || !staging.targetCommit || !staging.sourceCommit) {
     return staging?.reason || '待核实分支和需求提交'
@@ -123,12 +142,22 @@ function projectProgress(row: ReturnType<typeof deliveryOverview>['rows'][number
   if (productionConfirmed(row)) return { stage: '已上线' }
   if (branchConfirmed(row.staging, 'release')) return { stage: '已预发，待上线' }
   if (row.problem === '缺少分发' && row.group.every(task => task.status === 'planned')) return { stage: '待开发' }
-  const issue = stagingIssue(row)
+  const issue = deliveryIssue(row, 'release')
   if (issue === developing) return { stage: '开发中' }
+  if (issue) return { stage: '受阻', reason: issue }
   const git = row.location && snapshot.workspaces[row.location.workspaceId]?.git
   if (git?.error) return { stage: '受阻', reason: '无法读取工作树改动' }
-  if (git && git.dirtyCount > (git.gateReportCount ?? 0)) return { stage: '受阻', reason: '工作树有未提交改动' }
-  return issue ? { stage: '受阻', reason: issue } : { stage: '待预发' }
+  const dirty = git && git.dirtyCount > (git.gateReportCount ?? 0)
+  if (dirty && row.pin) return { stage: '受阻', reason: '已固定交付提交，工作树仍有未提交改动' }
+  if (row.staging?.mergeError) return { stage: '受阻', reason: row.staging.mergeError }
+  if (row.group.some(recoveredSelfTest)) {
+    return { stage: '待预发', reason: dirty
+      ? '手动合入预发时会核对原提交和当前改动的自测报告，再提交改动'
+      : '会话恢复后缺少自测结论，手动合入预发时将核对自测报告' }
+  }
+  if (dirty) return { stage: '待预发', reason: '手动合入时将一并提交工作树改动' }
+  const reason = stagingGitIssue(row)
+  return reason ? { stage: '受阻', reason } : { stage: '待预发' }
 }
 
 export function deliveryProgress(feature: FeatureGroup, tasks: DispatchTask[], snapshot: DashboardSnapshot) {

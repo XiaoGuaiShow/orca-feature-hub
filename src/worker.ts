@@ -10,7 +10,7 @@ import { integrationProjects, isCanceled } from './dispatch-scope'
 import { acceptanceRecord, appendRecord, branchConfirmed, captureRelease, dailySummary, deliveryIssue, deliveryOverview, selectedProject, stagingIssue } from './delivery'
 import {
   deliveryHead, deliveryTarget, dispatchStartedAt, inspectMerges, localRepo, mergeIntoRelease, mergeIntoTarget,
-  verifyPin, type MergeCache
+  resolutionSummary, verifyPin, verifyRecoveredSelfTest, type MergeCache
 } from './merge-tracking'
 import {
   inspectIntegration, openIntegrationChat, previewIntegration, readIntegrationResult, sendIntegration,
@@ -1409,6 +1409,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           isDeepStrictEqual(current.features.find(f => f.id === feature.id), feature)))
         if (result.status === 'failed' || result.status === 'skipped') mergeErrors.set(mergeKey(staging), result.reason)
         if (result.status === 'failed') orca.log(`release 自动合入失败 · ${feature.name} · ${staging.projectId} · ${result.reason}`)
+        if (result.resolvedFiles?.length) orca.log(`${feature.name} · ${staging.projectId} · ${result.reason}`)
       } catch (error) {
         mergeErrors.set(mergeKey(staging), '自动合入 release 失败')
         orca.log(`release 自动合入失败 · ${feature.name} · ${staging.projectId} · ${normalizeErrorMessage(error)}`)
@@ -1531,7 +1532,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     const jobs: { name: string; path: string; branch: string; check: MergeCheck; pinned: boolean; startedAt: number }[] = []
     for (const row of rows) {
-      const issue = deliveryIssue(row)
+      const issue = deliveryIssue(row, input.target)
       if (issue) throw workerError('invalid_params', row.name + '：' + issue)
       if (!row.location?.baseRef) throw workerError('invalid_params', row.name + '：工作树或分支基线待核实')
       const { path, branch, baseRef, workspaceId } = row.location
@@ -1540,6 +1541,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         throw workerError('invalid_params', row.name + '：工作树不在本机或执行者仍在工作')
       }
       const check = await deliveryTarget(path, branch, baseRef, input.target)
+      if (input.target === 'release') {
+        for (const task of row.group) {
+          const verified = await verifyRecoveredSelfTest(path, branch, check.sourceCommit, task).catch(() => false)
+          if (!verified) {
+            throw workerError('invalid_params', row.name + '：无法核实 #' + task.number + ' 引用的自测报告或当前改动的自测依据，请补充本轮开发自测结论')
+          }
+        }
+      }
       if (row.pin && row.pin.commit !== check.sourceCommit) {
         throw workerError('invalid_params', row.name + '：固定交付提交与需求分支不一致')
       }
@@ -1556,7 +1565,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           isDeepStrictEqual(current.dispatch?.items.filter(task => task.featureId === input.featureId), tasks) &&
           isDeepStrictEqual(current.features.find(item => item.id === input.featureId), feature)),
           { message: 'feat: ' + feature.name, pinned, startedAt })
-        results.push({ projectId: check.projectId, name, status: result.status, reason: result.reason })
+        results.push({ projectId: check.projectId, name, status: result.status, reason: result.reason,
+          resolvedFiles: result.resolvedFiles })
         if (result.status === 'failed' || result.status === 'skipped') {
           mergeErrors.set(mergeKey({ ...check, sourceCommit: result.sourceCommit }), result.reason)
         }
@@ -1579,7 +1589,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const check = input.target === 'release' ? row?.staging : row?.check
       if ((result.status === 'merged' || result.status === 'already-merged') && branchConfirmed(check, input.target)) {
         result.status = 'merged'
-        result.reason = '远端 ' + input.target + ' 已包含需求提交'
+        result.reason = '远端 ' + input.target + ' 已包含需求提交' + resolutionSummary(result.resolvedFiles)
       } else if (result.status === 'merged' || result.status === 'already-merged') {
         result.status = 'failed'
         result.reason = '合入已执行，远端 ' + input.target + ' 待核实，请刷新后重试'

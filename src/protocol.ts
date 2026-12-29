@@ -202,6 +202,7 @@ export type DeliveryMergeResult = {
     projectId: string
     name: string
     status: 'merged' | 'already-merged' | 'skipped' | 'failed'
+    resolvedFiles?: string[]
     reason: string
   }[]
 }

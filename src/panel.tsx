@@ -53,6 +53,7 @@ type FeedbackState = {
   tone: Tone
   title: string
   details?: string[]
+  featureId?: string
 } | null
 
 // --- Keyed Atoms (survive hot reload) ---
@@ -99,7 +100,9 @@ function branchKey(projectId: string, branch: string): string {
 }
 
 function errorMessage(error: unknown): string {
-  if (error instanceof Error) return error.message
+  if (error && typeof error === 'object' && 'message' in error && typeof error.message === 'string') {
+    return error.message
+  }
   return String(error)
 }
 
@@ -172,20 +175,34 @@ function closeCrossAgentDrawer(): void {
   set(crossUserPromptAtom, '')
 }
 
-function showError(title: string, error: unknown): void {
+function showError(title: string, error: unknown, featureId?: string): void {
   set(feedbackAtom, {
     tone: 'danger',
     title,
+    featureId,
     details: [errorMessage(error)]
   })
 }
 
-async function runAction<T>(fn: () => Promise<T>): Promise<T | undefined> {
+function renderFeedback(feedback: NonNullable<FeedbackState>) {
+  return (
+    <Callout tone={feedback.tone} title={feedback.title}>
+      <Stack gap="xs">
+        {feedback.details?.map((line, index) => <Text key={index} size="xs">{line}</Text>)}
+        <Row justify="end">
+          <Button size="xs" variant="ghost" onPress={() => set(feedbackAtom, null)}>关闭提示</Button>
+        </Row>
+      </Stack>
+    </Callout>
+  )
+}
+
+async function runAction<T>(fn: () => Promise<T>, errorTitle = '操作失败', featureId?: string): Promise<T | undefined> {
   set(busyAtom, true)
   try {
     return await fn()
   } catch (error) {
-    showError('操作失败', error)
+    showError(errorTitle, error, featureId)
     return undefined
   } finally {
     set(busyAtom, false)
@@ -722,6 +739,9 @@ function renderTask(item: DispatchTask, snapshot: DashboardSnapshot, busy: boole
   const { scope, prose } = parseScope(item.description)
   const loc = item.location
   const project = progress?.projects.get(loc?.projectId || scope?.projectId || '')
+  const feedback = read(feedbackAtom)
+  const reason = project?.reason
+  const shownInCard = reason && feedback?.featureId === item.featureId && feedback.details?.some(line => line.endsWith(reason))
   const stage = isCanceled(item) ? undefined : project?.stage ?? progress?.stage
   const title = '#' + item.number + ' · ' + item.title
   return (
@@ -738,7 +758,7 @@ function renderTask(item: DispatchTask, snapshot: DashboardSnapshot, busy: boole
       </Row>
       {item.problem ? <Text size="xs" tone="warning">{item.problem}</Text> : null}
       {item.conflict ? <Text size="xs" tone="warning">{item.conflict}</Text> : null}
-      {stage && project?.reason && !item.problem ? <Text size="xs" tone="warning">{project.reason}</Text> : null}
+      {stage && reason && !item.problem && !shownInCard ? <Text size="xs" tone="warning">{reason}</Text> : null}
       {!grouped && loc ? <Text size="xs" muted>{loc.branch}</Text> : null}
       {selected ? (
         <Stack gap="xs">
@@ -855,15 +875,18 @@ async function handleMergeDelivery(feature: FeatureGroup): Promise<void> {
       target,
       updatedAt: feature.updatedAt,
       taskIds: tasks.map(task => task.uid)
-    }, { timeoutMs: 120000 }))
+    }, { timeoutMs: 120000 }), '合入 ' + target + ' 失败', feature.id)
     if (!result) return
     showSnapshot(result.snapshot)
     const completed = result.results.filter(row => row.status === 'merged' || row.status === 'already-merged')
-    const archived = result.snapshot.features.find(row => row.id === feature.id)?.release?.automatic
+    const current = result.snapshot.features.find(row => row.id === feature.id)
+    const archived = current?.release?.automatic
     const success = completed.length > 0 && completed.length === result.results.length
     set(feedbackAtom, {
-      tone: success ? 'success' : 'warning',
+      featureId: archived ? undefined : current?.id,
+      tone: success ? 'success' : completed.length ? 'warning' : 'danger',
       title: success ? '已提交、推送并合入 ' + result.target + (archived ? '，已自动归档' : '') :
+        !completed.length ? '合入 ' + result.target + ' 失败' :
         '合入 ' + result.target + ' 已完成 ' + completed.length + '/' + result.results.length + '，可重试未完成项目',
       details: result.results.map(row => row.name + ' · ' + row.reason)
     })
@@ -971,8 +994,11 @@ function renderFeatureCard(
     progress?.projects.size ? progress.merge : ''
   const merging = read(mergingAtom)
   const isMerging = merging?.featureId === feature.id
+  const feedback = read(feedbackAtom)
   const target = isMerging ? merging.target : read(mergeTargetAtom)[feature.id] ?? 'release'
   const mergeBusy = busy || read(syncingAtom) || Boolean(read(openingIntegrationAtom)) || Boolean(merging)
+  const mergeBlocked = snapshot.dispatchError ? '分发同步失败，请刷新后重试' :
+    !progress?.projects.size ? '请先核对分发任务关联的项目' : ''
   const localOnly = !tasks.length && !feature.integration && !feature.release
 
   return (
@@ -1061,13 +1087,15 @@ function renderFeatureCard(
             variant="solid"
             tone={target === 'master' ? 'danger' : 'accent'}
             tooltip={`合入 ${target}（${mergeTargetLabels[target]}）`}
-            disabled={mergeBusy || Boolean(snapshot.dispatchError) || !progress?.projects.size}
-            onPress={() => void handleMergeDelivery(feature)}
+            disabled={mergeBusy || Boolean(mergeBlocked)}
+            onPress={() => handleMergeDelivery(feature)}
           >
-            {isMerging ? `正在合入${mergeTargetLabels[target]}分支` : '提交、推送并合入'}
+            {isMerging ? '正在合入 ' + target + '…' : read(syncingAtom) ? '正在同步任务…' : '提交、推送并合入'}
           </Button>
         </Row>
       ) : null}
+      {tasks.length && !feature.release && mergeBlocked ? <Text size="xs" tone="warning">{mergeBlocked}</Text> : null}
+      {feedback?.featureId === feature.id ? renderFeedback(feedback) : null}
       {feature.notes ? (
         <Text size="xs" muted>
           {feature.notes}
@@ -1341,26 +1369,7 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {feedback ? (
-        <Callout tone={feedback.tone} title={feedback.title}>
-          <Stack gap="xs">
-            {feedback.details?.map((line, index) => (
-              <Text key={index} size="xs">
-                {line}
-              </Text>
-            ))}
-            <Row justify="end">
-              <Button
-                size="xs"
-                variant="ghost"
-                onPress={() => set(feedbackAtom, null)}
-              >
-                关闭提示
-              </Button>
-            </Row>
-          </Stack>
-        </Callout>
-      ) : null}
+      {feedback && !snapshot?.features.some(f => f.id === feedback.featureId) ? renderFeedback(feedback) : null}
 
       <Input
         label="搜索需求或仓库"
