@@ -49,7 +49,8 @@ export function defaultExecGit(
   return new Promise((resolve, reject) => {
     execFile(
       'git',
-      [...args],
+      // A timed-out background status check must not leave index.lock behind.
+      args[0] === 'status' ? ['--no-optional-locks', ...args] : [...args],
       {
         cwd,
         env,

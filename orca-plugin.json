@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "dispatch-feature-hub",
   "name": "需求分发看板 / Feature Hub",
-  "version": "0.2.6-dispatch.15",
+  "version": "0.2.6-dispatch.16",
   "description": "同步需求分发 Bot 的任务，按需求查看各仓 Git 进度、检查漏派、发起跨仓联调。支持提交、推送并合入所选 release 或 master，自动解决可独立合并的冲突。后台自动合入预发 release，全部项目合入生产 master 后自动归档。基于 Feature Hub v0.2.6。",
   "license": "MIT",
   "homepage": "https://github.com/maxichao/orca-feature-hub",

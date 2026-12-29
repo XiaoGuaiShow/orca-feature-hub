@@ -1565,8 +1565,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           isDeepStrictEqual(current.dispatch?.items.filter(task => task.featureId === input.featureId), tasks) &&
           isDeepStrictEqual(current.features.find(item => item.id === input.featureId), feature)),
           { message: 'feat: ' + feature.name, pinned, startedAt })
-        results.push({ projectId: check.projectId, name, status: result.status, reason: result.reason,
-          resolvedFiles: result.resolvedFiles })
+        results.push({
+          projectId: check.projectId, name, status: result.status, reason: result.reason,
+          ...(result.resolvedFiles?.length ? { resolvedFiles: result.resolvedFiles } : {})
+        })
         if (result.status === 'failed' || result.status === 'skipped') {
           mergeErrors.set(mergeKey({ ...check, sourceCommit: result.sourceCommit }), result.reason)
         }

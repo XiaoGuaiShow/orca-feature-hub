@@ -9,6 +9,9 @@ import { validReviewUrl } from './store'
 import type { DeliveryPin, DeliveryRecord, DispatchTask, FeatureGroup, MergeCheck, MergeTarget, ProjectSnapshot } from './protocol'
 
 const fullSha = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const indexLocked = '提交失败，Git 索引已锁定（index.lock）。请等待其他 Git 操作结束后重试，若持续失败请检查遗留锁文件'
+
+class MergeCheckError extends Error {}
 
 function git(path: string, ...args: string[]) {
   return defaultExecGit(['--no-replace-objects', ...args], path, 3000)
@@ -29,7 +32,7 @@ function validBranchName(branch: string) {
 }
 
 async function cleanDelivery(path: string, branch: string, source: string) {
-  const { stdout } = await git(path, 'status', '--porcelain=v2', '--branch', '--untracked-files=all')
+  const { stdout } = await git(path, '--no-optional-locks', 'status', '--porcelain=v2', '--branch', '--untracked-files=all')
   const lines = stdout.split(/\r?\n/).filter(Boolean)
   return lines.includes('# branch.head ' + branch) && lines.includes('# branch.oid ' + source) &&
     lines.every(line => line.startsWith('# ') || untrackedGateReport(line))
@@ -47,7 +50,7 @@ async function deliveryChanges(path: string) {
       continue
     }
     const status = entry.slice(0, 2)
-    if (status.includes('U') || status === 'AA' || status === 'DD') throw new Error('需求工作树存在未解决冲突')
+    if (status.includes('U') || status === 'AA' || status === 'DD') throw new MergeCheckError('需求工作树存在未解决冲突')
     dirty = true
     if (/[RC]/.test(status)) index++
   }
@@ -56,9 +59,17 @@ async function deliveryChanges(path: string) {
 
 async function commitDelivery(path: string, branch: string, source: string, message: string,
                               isCurrent: () => Promise<boolean>) {
+  // A linked worktree has its own index. Let a concurrent Git operation finish
+  // before checking the branch and task again. Only the lock owner may remove it.
+  const lock = (await git(path, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock')).stdout.trim()
+  for (const delay of [250, 500, 1000]) {
+    if (!existsSync(lock)) break
+    await new Promise(resolve => setTimeout(resolve, delay))
+  }
+  if (existsSync(lock)) throw new MergeCheckError(indexLocked)
   const head = (await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim()
   if (head !== branch || (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
-    throw new Error('需求分支或分发任务已变化')
+    throw new MergeCheckError('需求分支或分发任务已变化')
   }
   const { dirty, reports } = await deliveryChanges(path)
   if (!dirty) return source
@@ -66,12 +77,12 @@ async function commitDelivery(path: string, branch: string, source: string, mess
   await defaultExecGit(['add', '--all', '--', '.', ...exclusions], path, 30000)
   if ((await git(path, 'symbolic-ref', '--short', 'HEAD')).stdout.trim() !== branch ||
       (await deliveryHead(path, branch)).commit !== source || !await isCurrent()) {
-    throw new Error('提交前需求分支或分发任务已变化')
+    throw new MergeCheckError('提交前需求分支或分发任务已变化')
   }
   await defaultExecGit(['commit', '-m', message], path, 120000)
   const committed = (await deliveryHead(path, branch)).commit
   if (!await cleanDelivery(path, branch, committed) || !await isCurrent()) {
-    throw new Error('提交后需求工作树或分发任务已变化')
+    throw new MergeCheckError('提交后需求工作树或分发任务已变化')
   }
   return committed
 }
@@ -90,8 +101,6 @@ async function prepareHusky(path: string, worktree: string, hooks: string, boots
   await symlink(resolve(modules), link, process.platform === 'win32' ? 'junction' : 'dir')
   return link
 }
-
-class MergeCheckError extends Error {}
 
 async function mergeInWorktree(path: string, worktree: string, target: string, source: string,
                                run: (args: string[], cwd: string, timeoutMs?: number) => Promise<unknown>) {
@@ -183,8 +192,12 @@ export async function mergeIntoTarget(path: string, branch: string, check: Merge
       }
       try {
         source = await commitDelivery(path, branch, source, delivery.message, isCurrent)
-      } catch {
-        return { status: 'failed', sourceCommit: source, reason: '提交失败，请检查未解决冲突、Git 配置和提交检查结果' }
+      } catch (error) {
+        // Git errors can contain local paths and credentials. Only expose known causes.
+        let reason = '提交失败，请检查 Git 配置和提交检查结果'
+        if (error instanceof MergeCheckError) reason = error.message
+        else if (error instanceof Error && /[\\/]index\.lock\b/i.test(error.message)) reason = indexLocked
+        return { status: 'failed', sourceCommit: source, reason }
       }
       if (!await hasTaskCommit(path, branch, source, delivery.startedAt)) {
         return { status: 'skipped', sourceCommit: source, reason: '无法确认分支最新提交来自本次分发' }
